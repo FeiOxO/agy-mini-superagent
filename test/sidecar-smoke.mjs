@@ -23,7 +23,7 @@ db.close();
 const app = spawn(process.execPath, ['main.mjs'], {
   cwd: join(root, 'sidecars', 'dispatch'), windowsHide: true,
   env: {
-    ...process.env, AGY_MINI_HOME: temp, AGY_MINI_CLI: join(root, 'test', 'fixtures', 'agy.mjs'),
+    ...process.env, AGY_MINI_HOME: temp, AGY_MINI_WORKERS: '6', AGY_MINI_CLI: join(root, 'test', 'fixtures', 'agy.mjs'),
     ANTIGRAVITY_AGENTAPI_EXE: join(temp, 'missing-agent-api'),
     ANTIGRAVITY_SIDECAR_UI_TOKEN: token, ANTIGRAVITY_SIDECAR_WEB_PORT: '0',
     ANTIGRAVITY_LS_ADDRESS: 'localhost:0', ANTIGRAVITY_CSRF_TOKEN: 'test'
@@ -81,11 +81,17 @@ try {
   await click('已归档');
   await click('恢复');
   await click('全部');
-  await click('＋ 派发');
-  await page.getByLabel('任务标题').fill('整理验收清单');
-  await page.getByLabel('任务简报').fill('SLOW_FIXTURE');
-  await click('确认派发');
-  await page.getByText('执行中', { exact: true }).waitFor();
+  const titles = ['整理验收清单', '复核需求范围', '核对用户手册'];
+  const card = title => page.locator('article').filter({ hasText: title });
+  for (const title of titles) {
+    await click('＋ 派发');
+    await page.getByLabel('任务标题').fill(title);
+    await page.getByLabel('任务简报').fill('SLOW_FIXTURE');
+    await click('确认派发');
+    await card(title).waitFor();
+  }
+  await page.locator('#running').filter({ hasText: '3/6' }).waitFor();
+  for (const title of titles) await card(title).getByText('view_file').waitFor();
   await click('整理验收清单');
   await page.getByLabel('追问时机').selectOption('steer');
   await page.getByLabel('追问内容').fill('检查验收标准。');
@@ -98,11 +104,15 @@ try {
   await page.setViewportSize({ width: 290, height: 720 });
   await page.emulateMedia({ colorScheme: 'dark' });
   await noOverflow();
-  await click('取消');
-  await click('取消任务');
-  await page.getByText('已取消', { exact: true }).first().waitFor();
+  for (const title of titles) {
+    await card(title).getByRole('button', { name: '取消', exact: true }).click();
+    await click('取消任务');
+    await card(title).locator('.status').filter({ hasText: /正在取消|已取消/ }).waitFor();
+  }
+  for (const title of titles) await card(title).locator('.status.cancelled').waitFor();
+  await page.locator('#running').filter({ hasText: '0/6' }).waitFor();
   assert.deepEqual(errors, []);
-  console.log('Sidecar SDK + Chromium passed: authentication, routing, batch, multiple dependencies, followup, steering, archive, restore, cancel, narrow dark pane');
+  console.log('Sidecar SDK + Chromium passed: authentication, routing, batch, multiple dependencies, followup, steering, archive, restore, 3 independent launches (3/6), cancel (0/6), narrow dark pane');
 } finally {
   await browser?.close();
   if (app.exitCode === null) {
