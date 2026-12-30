@@ -45,7 +45,7 @@ export const tools = [
     wait_for_completion: { type: 'boolean', description: '仅在用户明确要求等结果再继续时设为 true。后台汇总无需等待。' },
     timeout_ms: { type: 'integer', minimum: 0, maximum: 60000, description: '同步等待上限，默认 15000 毫秒' }
   }, ['task_ids']),
-  tool('report', '仅执行会话可用。提交进度或终态报告，终态在 agy 进程结束时结算。', {
+  tool('report', '仅执行会话在权限允许时提交中途进度。终态请直接使用 CLI 结构化最终回答。兼容已有会话的终态报告。', {
     task_id, status: { type: 'string', enum: ['done', 'failed', 'blocked', 'progress'] },
     summary: text('结论或进度摘要'), detail: text('改动清单、证据和遗留问题'),
     plan: array(object({ text: text('步骤'), status: { type: 'string', enum: ['pending', 'doing', 'done'] } }, ['text', 'status']), 12)

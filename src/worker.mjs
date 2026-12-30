@@ -1,5 +1,5 @@
 import { spawn, execFile } from 'node:child_process';
-import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -20,9 +20,10 @@ const resultSchema = {
 function promptFor(job) {
   const lines = [
     `你是派发任务 ${job.task_id} 的执行会话，任务标题为 ${job.title}。`,
-    '只执行本轮简报中的工作，不再派发任务。长任务可调用 dispatch_report(status="progress") 提交进度与 plan。',
+    '只执行本轮简报中的工作，不再派发任务。仅在需要中途汇报且已获授权时，才用 dispatch_report(status="progress") 提交进度。',
     '有后台命令或子任务时，先等待并核对结果，再提交终态。无法核实时请报告 blocked。',
-    '完成后给出结构化结果。done 表示已完成，blocked 表示需要权限或补充信息，failed 表示执行失败。',
+    '直接在 CLI 最终回答中给出含 status、summary、detail 的 JSON 对象，由工作台自动接收。请勿调用 dispatch_report 提交终态。',
+    'done 表示已完成，blocked 表示需要权限或补充信息，failed 表示执行失败。遇到权限拒绝时停止对应操作，说明受阻原因。',
     'summary 给出简短结论，detail 记录改动、验证和遗留问题。保留用户已有工作。',
     `当前目录：${job.workspace}`
   ];
@@ -80,7 +81,38 @@ function transientFailure(message, code) {
     /\b(?:HTTP(?:\/[\d.]+)?|status(?: code)?)[:= ]+(?:408|429|5\d\d)\b/i.test(text);
 }
 
+function reportDenied(error) {
+  const message = String(error?.message ?? error ?? '');
+  return /(?:permission check failed for mcp "|user denied permission for mcp\()agy[-_]mini[-_]superagent_ms\/dispatch_report[")]/i.test(message);
+}
+
+// The CLI can close with SUCCESS and an empty response after a denied MCP call.
+// Only consult the final event of this run when the event stream lacks a reason.
+export function lastReportDenied(session, startedAt, brain = join(homedir(), '.gemini', 'antigravity-cli', 'brain')) {
+  if (!/^[a-f0-9-]{36}$/i.test(session)) return false;
+  const file = join(brain, session, '.system_generated', 'logs', 'transcript.jsonl');
+  let fd;
+  try {
+    fd = openSync(file, 'r');
+    const { size, mtimeMs } = fstatSync(fd);
+    if (mtimeMs < startedAt) return false;
+    const tail = Buffer.alloc(Math.min(size, 4096));
+    const count = readSync(fd, tail, 0, tail.length, size - tail.length);
+    const step = JSON.parse(tail.toString('utf8', 0, count).trimEnd().split('\n').at(-1));
+    // Transcript timestamps have second precision, including on resumed sessions.
+    return step.status === 'ERROR' && Date.parse(step.created_at) >= Math.floor(startedAt / 1000) * 1000 &&
+      reportDenied(step.error);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+const deniedReport = { status: 'blocked', summary: '反重力拒绝了 dispatch_report 的调用权限，未收到本轮最终报告。' };
+
 function cliFailure(message, code) {
+  if (reportDenied(message)) return deniedReport;
   const summary = String(message).slice(0, 2000);
   return { status: 'failed', summary, retryable: transientFailure(summary, code) };
 }
@@ -89,18 +121,22 @@ export function parseResult(result) {
   if (result?.status !== 'SUCCESS') {
     const states = { WAITING: 'blocked', CANCELED: 'cancelled', INTERRUPTED: 'interrupted' };
     const summary = result?.error?.message || result?.error || result?.response || 'agy 未返回成功结果';
+    if (result?.status === 'WAITING' && reportDenied(summary)) return deniedReport;
     if (states[result?.status]) return { status: states[result.status], summary: String(summary) };
     const code = result?.error?.status_code ?? result?.error?.code ?? result?.status_code;
     return cliFailure(summary, code);
   }
-  let report = result.structured_output;
-  if (!report || typeof report === 'string') {
-    try { report = JSON.parse(report || result.response); } catch { report = null; }
-  }
-  if (['done', 'blocked', 'failed'].includes(report?.status) && typeof report.summary === 'string' && report.summary.trim()) {
-    return { status: report.status, summary: report.summary.trim(), detail: String(report.detail ?? '') };
+  for (let report of [result.structured_output, result.response]) {
+    if (!report) continue;
+    if (typeof report === 'string') {
+      try { report = JSON.parse(report); } catch { continue; }
+    }
+    if (['done', 'blocked', 'failed'].includes(report?.status) && typeof report.summary === 'string' && report.summary.trim()) {
+      return { status: report.status, summary: report.summary.trim(), detail: String(report.detail ?? '') };
+    }
   }
   const text = String(result.response || '').trim();
+  if (!text && reportDenied(result.error)) return deniedReport;
   return { status: 'ended', summary: text || '回合已结束，未收到明确结论', detail: text };
 }
 
@@ -173,6 +209,7 @@ async function runJob(ledger, job) {
   });
   const closed = new Promise(resolve => child.once('close', resolve));
   let result, error, initialized = false, stopping = false, stderr = '', lastActivity;
+  let denied = false;
   function stop(reason) {
     if (stopping) return;
     stopping = true;
@@ -206,6 +243,7 @@ async function runJob(ledger, job) {
       }
       if (event.event === 'step_update') {
         const step = event.step_update;
+        if (reportDenied(step?.error) || reportDenied(step?.tool_info?.error)) denied = true;
         const activity = step?.tool_info?.name || step?.tool_name || (step?.step_type === 'agent_response' ? '整理报告' : '');
         if (activity && activity !== lastActivity) {
           lastActivity = activity;
@@ -230,7 +268,14 @@ async function runJob(ledger, job) {
     const message = result?.error || stderr.trim().split('\n').at(-1) || `agy 未产生完整结果（退出码 ${code}）`;
     return cliFailure(message);
   }
-  return parseResult(result);
+  const output = parseResult(result);
+  if (output.status === 'ended' && !output.detail) {
+    const task = ledger.get(job.owner, job.task_id);
+    if (!task.pendingReport && (denied || reportDenied(stderr) || lastReportDenied(task.conversation_id, task.started_at))) {
+      return deniedReport;
+    }
+  }
+  return output;
 }
 
 async function execute(ledger, job) {

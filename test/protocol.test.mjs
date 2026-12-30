@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { parseResult } from '../src/worker.mjs';
+import { lastReportDenied, parseResult } from '../src/worker.mjs';
 import { Ledger } from '../src/ledger.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -196,10 +196,49 @@ test('等待不占住 MCP，另一请求可终止已启动的子进程', { timeo
 
 test('结构化阻塞、非结构化输出和显式失败有各自的结算状态', () => {
   assert.equal(parseResult({ status: 'SUCCESS', response: '{"status":"blocked","summary":"需要权限"}' }).status, 'blocked');
+  assert.equal(parseResult({ status: 'SUCCESS', structured_output: {}, response: '{"status":"done","summary":"已核验"}' }).status, 'done');
   assert.equal(parseResult({ status: 'SUCCESS', response: '已返回文本' }).status, 'ended');
   assert.equal(parseResult({ status: 'ERROR', error: 'offline' }).status, 'failed');
   assert.equal(parseResult({ status: 'WAITING', response: '请授权' }).status, 'blocked');
   assert.equal(parseResult({ status: 'INTERRUPTED' }).status, 'interrupted');
+});
+
+test('报告权限被拒且 CLI 返回空成功时任务受阻，取消依赖并向主会话送达一次', { timeout: 12000 }, async t => {
+  const { call, hook } = harness(t);
+  const batch = await call('launch_many', { tasks: [
+    { title: '报告被拒', brief: 'DENIED_FIXTURE' },
+    { title: '等待报告', brief: '整理结论', depends_on_index: [0] }
+  ] });
+  const { tasks } = await call('wait', { task_ids: batch.tasks.map(task => task.task_id), timeout_ms: 5000 });
+  assert.deepEqual(tasks.map(task => task.status), ['blocked', 'cancelled']);
+  assert.match(tasks[0].summary, /拒绝了 dispatch_report/);
+  assert.equal(tasks[0].retry_health, undefined);
+  assert.equal(tasks[1].attempt, 0);
+  assert.match(hook('PreInvocation').injectSteps[0].systemMessage.systemMessage, /blocked.*cancelled/);
+  assert.deepEqual(hook('PreInvocation'), {});
+});
+
+test('仅识别本轮最后一条报告权限拒绝，保留独立的结构化结论', t => {
+  const error = 'user denied permission for mcp(agy-mini-superagent_ms/dispatch_report)';
+  const done = { status: 'done', summary: '完成', detail: '核对通过' };
+  assert.deepEqual(parseResult({ status: 'SUCCESS', error, structured_output: done }), done);
+  assert.equal(parseResult({ status: 'SUCCESS', error }).status, 'blocked');
+  assert.equal(parseResult({ status: 'ERROR', error: { message: error } }).status, 'blocked');
+  assert.equal(parseResult({ status: 'SUCCESS', error: error.replace('dispatch_report', 'other') }).status, 'ended');
+  const brain = mkdtempSync(join(tmpdir(), 'mini-cli-'));
+  t.after(() => rmSync(brain, { recursive: true, force: true }));
+  const session = '01234567-89ab-cdef-0123-456789abcdef';
+  const logs = join(brain, session, '.system_generated', 'logs');
+  mkdirSync(logs, { recursive: true });
+  const file = join(logs, 'transcript.jsonl');
+  const started = Date.now() - 1000;
+  const step = JSON.stringify({ created_at: new Date(started).toISOString(), status: 'ERROR', error });
+  assert.equal(lastReportDenied(session, started, brain), false);
+  writeFileSync(file, `${'x'.repeat(6000)}\n${step}\r\n`);
+  assert.equal(lastReportDenied(session, started, brain), true);
+  assert.equal(lastReportDenied(session, started + 1000, brain), false);
+  writeFileSync(file, `${step}\n{"status":"DONE"}\n`);
+  assert.equal(lastReportDenied(session, started, brain), false);
 });
 
 test('只有 CLI 瞬时错误自动重试，业务失败和权限问题交给主会话', () => {
