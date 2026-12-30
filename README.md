@@ -13,7 +13,9 @@
 把结果交给第三项汇总，第三项要等前两项都成功后再开始。把批次号发给我。
 ```
 
-点击标题可看完整简报、子会话 ID、计划、历次报告和追问入口。执行中收到的追问会排到下一轮。工作台的 **待处理** 筛选收集失败、受阻、中断和缺少明确结论的任务。
+点击标题可看完整简报、子会话 ID、计划、历次报告和追问入口。追问默认排到下一轮。选 **本轮纠偏** 可在子会话下一次模型调用前插入补充要求。若本轮已经结束，补充要求会在成功或正常结束后转到下一轮。工作台的 **待处理** 筛选收集失败、受阻、中断和缺少明确结论的任务。
+
+**主会话模式** 默认为按需派发。选 **必派发** 后，插件提示当前主会话负责拆分和验收，并通过 `PreToolUse` 拦截常用的直接文件写入与编辑工具。终端和其他 MCP 工具仍由宿主管理。可固定一个工作区，或自动匹配任务标题和简报前 200 字中的工作区目录名。仅命中一个目录名时使用它，其他情况使用首个工作区。切回按需派发即可恢复直接编辑。
 
 ## 安装和校验
 
@@ -27,7 +29,7 @@ agy plugin list --json
 agy plugin validate "$env:USERPROFILE\.gemini\config\plugins\agy-mini-superagent" --strict
 ```
 
-使用 `.\install.ps1 -NodePath 'D:\node\node.exe'` 指定运行时。仅打包用 `.\install.ps1 -PackOnly`。便携 ZIP 位于 `dist`，解压后可再次运行安装器。若已有同名版本，先等任务结束，再用 `agy plugin uninstall agy-mini-superagent` 卸载旧版。
+使用 `.\install.ps1 -NodePath 'D:\node\node.exe'` 指定运行时。仅打包用 `.\install.ps1 -PackOnly`。便携 ZIP 位于 `dist`，解压后可再次运行安装器。已有 0.1.0 时等任务结束，运行 `.\install.ps1 -Update`。首次启动 0.2.0 时会自动升级 SQLite 账本，保留任务、报告和待投递回执。升级后的账本需要 0.2.0 或更高版本。
 
 桌面端从辅助面板加载 Sidecar。CLI 也能用派发工具。若旧会话尚未加载插件，请新建会话，检查插件列表中的 `agy-mini-superagent` 是否启用。
 
@@ -37,12 +39,12 @@ agy plugin validate "$env:USERPROFILE\.gemini\config\plugins\agy-mini-superagent
 | --- | --- |
 | `dispatch_launch` | 传 `title` 和 `brief`。返回任务 ID，子会话 ID 在 `agy` 初始化后可查。`continue_task_id` 在原任务上追加简报。 |
 | `dispatch_launch_many` | 一批 1–16 项，先整批校验。`depends_on_index` 从 0 起算，引用本批前面的项。`depends_on` 可引用当前主会话的任务 ID。 |
-| `dispatch_workspaces` | 查看当前会话的本地目录。`workspace` 接受唯一目录名、根目录或其内部目录的绝对路径。 |
-| `dispatch_candidates` | 列出可复用的已结算会话。用 `handoff_from` 及 `handoff_reason` 创建同目录后继任务。 |
-| `dispatch_list` | 查询本会话的任务及全局并发。`include_archived` 包含已归档记录。 |
+| `dispatch_workspaces` | 查看当前会话的本地目录及派发目标。`workspace` 接受唯一目录名、根目录或其内部目录的绝对路径。`cwd` 可指定已有目录。显式的 `workspace` 优先。 |
+| `dispatch_candidates` | 列出最近七天可复用的已结算会话。默认 5 项，`limit` 支持 1–10。用 `handoff_from` 及 `handoff_reason` 创建同目录后继任务。 |
+| `dispatch_list` | 查询本会话的任务、名额和全局并发。`blocked_by` 列出待完成的依赖。`include_archived` 包含已归档记录。 |
 | `dispatch_inspect` | 按 `task_id` 查看简报、计划、待处理追问和最近 60 条报告。 |
-| `dispatch_message` | 传 `task_id`、`message` 追问或续派。每次复用相同子会话。 |
-| `dispatch_cancel` | 取消排队任务或终止执行中的本轮进程。已经写入的文件需另行检查。 |
+| `dispatch_message` | 传 `task_id`、`message` 追问或续派。`mode` 默认为 `queue`，`steer` 在当前轮的下一次 `PreInvocation` 注入。 |
+| `dispatch_cancel` | 取消排队任务或终止执行中的本轮进程。可附 `reason`。已经写入的文件需另行检查。 |
 | `dispatch_wait` | 传 `task_ids`，默认等 15 秒，`timeout_ms` 上限 60000。 |
 | `dispatch_report` | 执行会话提交 `progress`、`done`、`blocked` 或 `failed`。进度可附 `plan`。进程退出后结算终态，缺少报告时读取 CLI 结构化结果。 |
 
@@ -58,13 +60,29 @@ agy plugin validate "$env:USERPROFILE\.gemini\config\plugins\agy-mini-superagent
 }
 ```
 
-## 运行边界
+## 调度与回报
 
 - 每项任务有独立的 `agy --no-server` 进程和会话，多个任务可以共享目录。并行修改应划分文件范围，或用依赖排序。需要交互授权时可能返回受阻或失败。每轮最长 60 分钟。
-- 仅 `done` 放行依赖。前置任务失败或取消会连带取消后续排队任务。在侧栏重试时先处理前置条件。中断任务需要手动重试。
-- 桌面端 Sidecar 通过 Agent API 向原主会话发送报告。批次全部结算后发送一条汇总。若投递暂时失败，收件箱会保留报告，30 秒后可重试，主会话下次运行时也能通过 Hook 获取状态。CLI 独立使用时可用 `dispatch_wait` 和 `dispatch_inspect` 主动读取。跨桌面端与 CLI 的会话跳转取决于宿主的会话可见性，可在任务详情复制 ID 后用 `agy --conversation <ID>` 续接。
+- 默认全局 6 个并发位，按登记先后认领已就绪的任务。等待依赖时释放并发位。每主会话默认 64 个名额，统计活跃任务和 24 小时内更新过的未归档结算任务。归档可释放名额。整批超限时全部拒绝。
+- 仅 `done` 放行依赖。前置任务失败、受阻或取消会连带取消后续排队任务。先处理前置条件，再从侧栏重试。中断任务需要手动重试。
+- CLI 报告 HTTP 408、429、5xx 或可识别的网络瞬时错误时，保留并发位，按 15、30、60 秒退避，已有子会话时原地续跑。`retry_at` 和 `retry_health` 可查预计时间、次数及最近故障。等待期间可取消。业务失败、权限阻塞和目录准备失败直接回报。自动续跑可能遇到部分已生效的操作，执行端会先核对已有成果。
+- 子会话 `Stop` 提供 `fullyIdle=false` 时，插件记录后台收尾，在宿主允许时请求一次续轮。若进程退出时仍有未确认的后台活动，按 `blocked` 处理。这个机制依赖宿主的空闲信号，尚缺 DSH 的逐个后台作业巡检和超时终止接口。
+- 进度报告即时入账，主会话活跃时通过 `PreInvocation` 按任务合并提醒，间隔至少 60 秒。桌面端 Sidecar 使用 Agent API 向原主会话投递终态，首批全部结算后发送一条汇总。投递失败按 2、4、8 秒退避，之后留给主会话下次运行时读取。每条回执有固定编号，认领租期为 30 秒。若宿主已接收但确认丢失，可能再次收到相同编号。
+- CLI 独立使用时可用 `dispatch_wait` 和 `dispatch_inspect` 主动读取。跨桌面端与 CLI 的会话跳转取决于宿主的会话可见性，可在任务详情复制 ID 后用 `agy --conversation <ID>` 续接。
 - 本地账本默认位于 `~/.agy-mini-superagent/dispatch.sqlite`，包含简报、目录、报告和会话映射。归档只改变工作台记录的可见性。启动及桌面端运行期间自动归档七天前结算的记录。可用环境变量 `AGY_MINI_HOME` 指定数据目录，`AGY_MINI_WORKERS` 设置并发上限，默认 6，可设 1–16。修改后重启反重力，使后台进程使用一致的设置。
+- `AGY_MINI_MAX_TASKS` 设置会话名额，`AGY_MINI_RETRY_MS` 设置退避毫秒数，例如 `15000,30000,60000`，设 `off` 关闭自动续跑。`AGY_MINI_WORKER_AGENT` 指定默认执行代理，单项 `agent_preset` 优先。
 - 本版聚焦派发、回流和工作台。原 DSH 的输入框 `@` 选择器、每日工作区、语音和完整历史分析页未移植。侧栏提供工作区选择、批次计数、成功率及耗时中位数。
+
+## 可选的任务独立目录
+
+设置 `AGY_MINI_TASK_ROOT` 后，每项新任务在工作区的 `<目录名>/<任务 ID>` 下执行。默认创建空目录。可用 `AGY_MINI_PREPARE` 指定准备程序及参数的 JSON 数组，参数中的 `{dir}` 会替换成目标绝对路径。准备程序在任务目录的父目录运行，需在 10 分钟内创建目标目录。续派、交接和自动续跑复用原目录。任务目录由项目维护者管理。
+
+在 Git 项目中，可在启动反重力前设置以下环境变量，使每个任务从当前提交创建独立的 worktree。
+
+```powershell
+$env:AGY_MINI_TASK_ROOT = '.agy-tasks'
+$env:AGY_MINI_PREPARE = '["git","worktree","add","--detach","{dir}","HEAD"]'
+```
 
 ## 开发验证
 

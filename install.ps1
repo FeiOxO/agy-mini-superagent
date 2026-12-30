@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [string]$NodePath,
-    [switch]$PackOnly
+    [switch]$PackOnly,
+    [switch]$Update
 )
 
 $ErrorActionPreference = 'Stop'
@@ -47,6 +48,65 @@ function Test-Plugin($target) {
     if ($LASTEXITCODE -ne 0) { throw "Plugin validation failed for $target" }
 }
 
+function Update-Plugin($existing, $stage) {
+    $expected = Join-Path $env:USERPROFILE ".gemini\config\plugins\$pluginName"
+    $destination = (Get-Item -LiteralPath $existing.path).FullName
+    if ($destination -ne $expected) { throw "Expected a user installation at $expected" }
+    $local = Get-Content -LiteralPath (Join-Path $destination 'plugin.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($local.name -ne $pluginName -or [version]$local.version -gt [version]$manifest.version) {
+        throw 'Unexpected plugin name or version. Refusing to downgrade.'
+    }
+    $checkActive = @'
+const {existsSync} = require('node:fs');
+const {join} = require('node:path');
+const {homedir} = require('node:os');
+const file = join(process.env.AGY_MINI_HOME || join(homedir(), '.agy-mini-superagent'), 'dispatch.sqlite');
+if (existsSync(file)) {
+  const db = new (require('node:sqlite').DatabaseSync)(file, {readOnly:true});
+  const active = db.prepare(`SELECT 1 FROM tasks WHERE status IN ('queued','running') LIMIT 1`).get();
+  db.close();
+  if (active) process.exit(2);
+}
+'@
+    & $runtime --no-warnings -e $checkActive
+    if ($LASTEXITCODE -ne 0) { throw 'Wait for queued and running tasks to finish before updating.' }
+    $changes = foreach ($file in Get-ChildItem -LiteralPath $stage -File -Recurse) {
+        $relative = $file.FullName.Substring($stage.Length + 1)
+        $target = Join-Path $destination $relative
+        if (!(Test-Path -LiteralPath $target -PathType Leaf)) { throw "Missing installed file: $relative" }
+        if ((Get-FileHash -LiteralPath $target).Hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) {
+            [pscustomobject]@{ Source = $file.FullName; Target = $target; Original = [IO.File]::ReadAllBytes($target) }
+        }
+    }
+    if (!$changes) { return }
+    if ($existing.enabled) {
+        & $agy plugin disable $pluginName
+        if ($LASTEXITCODE -ne 0) { throw 'Could not pause the installed plugin.' }
+    }
+    $written = [Collections.Generic.List[object]]::new()
+    try {
+        foreach ($change in $changes) {
+            $written.Add($change)
+            Copy-Item -LiteralPath $change.Source -Destination $change.Target -Force
+            if ((Get-FileHash -LiteralPath $change.Target).Hash -ne (Get-FileHash -LiteralPath $change.Source).Hash) {
+                throw "Could not verify $($change.Target)"
+            }
+        }
+        Test-Plugin $destination
+    } catch {
+        foreach ($change in $written) {
+            [IO.File]::WriteAllBytes($change.Target, $change.Original)
+        }
+        throw
+    } finally {
+        if ($existing.enabled) {
+            & $agy plugin enable $pluginName
+            if ($LASTEXITCODE -ne 0) { throw 'Could not reactivate the installed plugin.' }
+        }
+    }
+    Write-Host "Verified $($written.Count) updated files."
+}
+
 $runtime = Find-NodeRuntime
 Write-Host "Runtime $runtime"
 $dist = Join-Path $PSScriptRoot 'dist'
@@ -90,11 +150,14 @@ if ($PackOnly) { return }
 
 $existing = & $agy plugin list --json | ConvertFrom-Json | Where-Object { $_.name -eq $pluginName }
 if ($existing) {
-    throw "Already installed at $($existing.path). To replace it, first run agy plugin uninstall $pluginName."
+    if (!$Update) { throw "Already installed at $($existing.path). Run install.ps1 -Update to upgrade." }
+    Update-Plugin $existing $stage
+} else {
+    & $agy plugin install $stage
+    if ($LASTEXITCODE -ne 0) { throw 'Antigravity could not install the plugin.' }
 }
-& $agy plugin install $stage
-if ($LASTEXITCODE -ne 0) { throw 'Antigravity could not install the plugin.' }
 $installed = & $agy plugin list --json | ConvertFrom-Json | Where-Object { $_.name -eq $pluginName }
-if (!$installed -or !$installed.enabled) { throw 'The plugin is not enabled in the Antigravity inventory.' }
+if (!$installed -or $installed.version -ne $manifest.version) { throw 'Plugin inventory version mismatch.' }
+if ((!$existing -or $existing.enabled) -and !$installed.enabled) { throw 'The plugin is not enabled in the Antigravity inventory.' }
 Test-Plugin $installed.path
 Write-Host "Installed $pluginName $($installed.version) at $($installed.path)"
