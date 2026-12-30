@@ -49,15 +49,28 @@ try {
   await page.goto(`${url}/?conversationId=${scope.owner}&token=${token}`);
   const click = name => page.getByRole('button', { name, exact: true }).first().click();
   const noOverflow = async () => assert.equal(await page.evaluate(() => document.body.scrollWidth <= innerWidth), true);
+  await page.getByLabel('主会话模式').selectOption('auto');
+  await page.getByText(/已开启必派发/).waitFor();
   await click('＋ 派发');
+  assert.equal(await page.getByLabel('工作目录').inputValue(), '');
   await page.getByLabel('任务标题').fill('检查接口契约');
   await page.getByLabel('任务简报').fill('只读检查接口文档及参数。');
   await click('＋ 添加并行任务');
   await page.getByLabel('任务标题').last().fill('复核集成测试');
-  await page.getByLabel('任务简报').last().fill('根据接口报告检查测试覆盖。');
-  await page.getByLabel('前置任务').last().selectOption({ index: 1 });
+  await page.getByLabel('任务简报').last().fill('检查集成测试覆盖。');
+  await click('＋ 添加并行任务');
+  await page.getByLabel('任务标题').last().fill('汇总检查结果');
+  await page.getByLabel('任务简报').last().fill('等待两份报告后整理缺口。');
+  await page.getByRole('checkbox', { name: '任务 1' }).last().check();
+  await page.getByRole('checkbox', { name: '任务 2' }).last().check();
   await click('确认派发');
-  await page.getByText('已结算 2/2').waitFor();
+  await page.getByText('已结算 3/3').waitFor();
+  await click('汇总检查结果');
+  const dependencies = await page.locator('#record .meta').innerText();
+  assert.match(dependencies, /前置任务 t-[^、]+、t-/);
+  await page.getByRole('button', { name: '关闭' }).click();
+  await page.getByLabel('主会话模式').selectOption('');
+  await page.getByText('已恢复按需派发').waitFor();
   await noOverflow();
   await click('检查接口契约');
   await page.locator('#record .report').waitFor();
@@ -73,6 +86,11 @@ try {
   await page.getByLabel('任务简报').fill('SLOW_FIXTURE');
   await click('确认派发');
   await page.getByText('执行中', { exact: true }).waitFor();
+  await click('整理验收清单');
+  await page.getByLabel('追问时机').selectOption('steer');
+  await page.getByLabel('追问内容').fill('检查验收标准。');
+  await click('发送追问');
+  await page.getByText('1 条待追问').waitFor();
   if (process.env.BOARD_SCREENSHOT) {
     await page.locator('#notice').waitFor({ state: 'hidden' });
     await page.screenshot({ path: process.env.BOARD_SCREENSHOT, fullPage: true });
@@ -84,7 +102,7 @@ try {
   await click('取消任务');
   await page.getByText('已取消', { exact: true }).first().waitFor();
   assert.deepEqual(errors, []);
-  console.log('Sidecar SDK + Chromium passed: authentication, batch, dependencies, followup, archive, restore, cancel, narrow dark pane');
+  console.log('Sidecar SDK + Chromium passed: authentication, routing, batch, multiple dependencies, followup, steering, archive, restore, cancel, narrow dark pane');
 } finally {
   await browser?.close();
   if (app.exitCode === null) {

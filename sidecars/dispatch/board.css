@@ -62,6 +62,8 @@ h3 { font-size: 14px; font-weight: 620; }
 .mark i:last-child { height: 13px; }
 .toolbar { margin-bottom: 11px; }
 .toolbar select { flex: 1; text-overflow: ellipsis; }
+.route { grid-template-columns: auto minmax(0,1fr); align-items: center; gap: 10px; margin-bottom: 12px; }
+.route select { text-overflow: ellipsis; }
 .overview, article, .empty {
   background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px;
 }
@@ -94,7 +96,7 @@ article { padding: 12px 14px; min-width: 0; }
 .status.running::before { box-shadow: 0 0 0 3px var(--wash); }
 .status.done { color: var(--ok); }
 .status.failed, .status.interrupted { color: var(--red); }
-.status.blocked, .status.ended { color: var(--amber); }
+.status.blocked, .status.ended, .status.retry { color: var(--amber); }
 button.title {
   display: block; max-width: 100%; font-size: 14px; font-weight: 650; padding: 0; border: none;
   margin: 6px 0; background: transparent; white-space: normal; text-align: left; overflow-wrap: anywhere;
@@ -127,6 +129,11 @@ textarea { resize: vertical; display: block; }
 fieldset { padding: 10px 0; border: 0; border-top: 1px solid var(--line); min-width: 0; margin: 12px 0 0; display: grid; gap: 9px; }
 legend { font-weight: 600; }
 #add { color: var(--accent); padding-inline: 0; }
+.dep { color: var(--muted); font-size: 12px; }
+.dependencies { display: flex; gap: 6px 12px; flex-wrap: wrap; margin-top: 5px; }
+.dependencies label { display: flex; align-items: center; color: var(--ink); cursor: pointer; }
+.dependencies input { accent-color: var(--accent); margin: 0; width: auto; }
+#mode { flex: 1; font-size: 12px; }
 #record .meta, pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 12px; }
 #record .meta { margin-top: 8px; color: var(--muted); }
 #record pre { padding: 10px; background: var(--tint); border-radius: 7px; margin-top: 6px; }

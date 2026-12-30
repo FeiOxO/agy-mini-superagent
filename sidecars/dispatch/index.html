@@ -20,6 +20,9 @@
       <select id="workspace" aria-label="筛选工作区"><option value="">全部工作区</option></select>
       <button id="refresh" class="quiet">刷新</button>
     </div>
+    <label class="route">主会话模式
+      <select id="routing" disabled><option value="">按需派发</option></select>
+    </label>
     <section class="overview" aria-label="任务统计">
       <div class="numbers">
         <div><span>全局并发</span><strong id="running">–</strong></div>
@@ -55,7 +58,7 @@
       <div class="row"><legend>任务</legend><button type="button" class="remove quiet">移除</button></div>
       <input name="title" maxlength="120" required aria-label="任务标题" placeholder="任务标题">
       <textarea name="brief" maxlength="12000" rows="4" required aria-label="任务简报" placeholder="目标、文件范围和验收方式"></textarea>
-      <label class="dep">前置任务<select name="depends"></select></label>
+      <div class="dep" hidden><span>等待以下任务成功</span><div class="dependencies"></div></div>
     </fieldset>
   </template>
   <dialog id="detail">
@@ -63,7 +66,13 @@
     <div id="record"></div>
     <form id="follow">
       <textarea id="message" maxlength="12000" rows="3" required aria-label="追问内容" placeholder="补充要求，或让这个会话继续工作"></textarea>
-      <div class="actions"><button class="primary">发送追问</button></div>
+      <div class="actions">
+        <select id="mode" aria-label="追问时机">
+          <option value="queue">下一轮处理</option>
+          <option value="steer">本轮纠偏</option>
+        </select>
+        <button class="primary">发送追问</button>
+      </div>
     </form>
   </dialog>
   <dialog id="confirm">

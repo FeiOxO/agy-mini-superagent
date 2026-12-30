@@ -61,6 +61,7 @@ function summary(tasks) {
   $('issues').classList.toggle('none', !problems.length);
   $('bar').replaceChildren(...Array.from({ length: state.max_workers }, (_, i) => node('i', '', i < state.running ? 'busy' : '')));
   $('stats').replaceChildren();
+  $('stats').append(node('span', `会话名额 ${state.session_tasks}/${state.max_tasks_per_session}`));
   if (finished.length) {
     const times = finished.filter(task => task.started_at).map(task => task.finished_at - task.started_at).sort((a, b) => a - b);
     $('stats').append(node('span', `成功率 ${Math.round(100 * complete.length / finished.length)}%`));
@@ -116,7 +117,10 @@ function actions(task, detail = false) {
 }
 
 function status(task) {
-  return node('span', task.cancelling ? '正在取消' : labels[task.status], `status ${task.status}`);
+  if (task.cancelling) return node('span', '正在取消', 'status running');
+  if (task.retry_at) return node('span', `${duration(task.retry_at - Date.now())}后续跑`, 'status retry');
+  if (task.status === 'running' && task.background) return node('span', '后台收尾', 'status running');
+  return node('span', labels[task.status], `status ${task.status}`);
 }
 
 function card(task) {
@@ -125,14 +129,15 @@ function card(task) {
   const time = task.started_at ? duration((task.finished_at || Date.now()) - task.started_at) : '';
   row.append(status(task), node('span', time, 'time'));
   item.append(row, button(task.title, () => inspect(task.task_id), 'title'));
-  const waiting = task.depends_on.filter(id => state.tasks.some(other => other.task_id === id && other.status !== 'done'));
-  const text = waiting.length && task.status === 'queued' ? `等待 ${waiting.length} 个前置任务` : task.summary || task.activity;
+  const waiting = task.blocked_by || [];
+  const text = waiting.length ? `等待 ${waiting.length} 个前置任务` : task.summary || task.activity;
   if (text) item.append(node('p', text, 'summary'));
   const tags = node('div', undefined, 'tags');
   const path = node('span', folder(task.workspace));
   path.title = task.workspace;
   tags.append(path);
   if (task.attempt > 1) tags.append(node('span', `第 ${task.attempt} 轮`));
+  if (task.retry_health) tags.append(node('span', `自动重试 ${task.retry_health.attempts} 次`));
   if (task.plan.length) tags.append(node('span', `计划 ${task.plan.filter(step => step.status === 'done').length}/${task.plan.length}`));
   if (task.report_count) tags.append(node('span', `${task.report_count} 条报告`));
   if (task.followups) tags.append(node('span', `${task.followups} 条待追问`));
@@ -215,6 +220,17 @@ async function refresh() {
       options($('workspace'), all, true);
       state.previous = JSON.stringify(all);
     }
+    const routing = $('routing');
+    const routes = JSON.stringify([state.target, state.folders]);
+    if (!state.savingRoute && routes !== state.routes) {
+      const choices = [new Option('按需派发', ''), new Option('必派发 · 自动选择', 'auto')];
+      for (const path of state.folders) choices.push(new Option(`必派发 · ${path}`, path));
+      if (!choices.some(option => option.value === state.target)) choices.push(new Option('目标不可用，请重选', state.target));
+      routing.replaceChildren(...choices);
+      routing.value = state.target;
+      routing.disabled = false;
+      state.routes = routes;
+    }
     $('new').disabled = !state.folders.length;
     $('error').hidden = true;
     render();
@@ -237,15 +253,20 @@ async function inspect(id, update = false) {
     state.detailTime = task.updated_at;
     const record = $('record');
     const meta = [task.task_id, task.workspace];
+    if (task.task_dir) meta.push(`独立目录 ${task.task_dir}`);
     if (task.conversation_id) meta.push(`子会话 ${task.conversation_id}`);
     if (task.depends_on.length) meta.push(`前置任务 ${task.depends_on.join('、')}`);
     if (task.handoff_from) meta.push(`交接自 ${task.handoff_from} · ${task.handoff_reason}`);
     if (task.successor) meta.push(`已交接至 ${task.successor}`);
+    if (task.retry_health) meta.push(`已自动重试 ${task.retry_health.attempts} 次，最近故障 ${task.retry_health.last_error}`);
+    if (task.last_steer_at) meta.push(`最近一次纠偏注入于 ${new Date(task.last_steer_at).toLocaleTimeString('zh-CN')}`);
     record.replaceChildren(status(task), node('h3', task.title), node('p', meta.join('\n'), 'meta'));
     if (task.conversation_id && host.ui?.toggleConversation) {
       record.append(button('打开子会话', () => host.ui.toggleConversation(task.conversation_id), 'quiet'));
     }
     record.append(node('h3', '任务简报'), node('pre', task.brief));
+    for (const text of task.pending_steers) record.append(node('h3', '等待本轮纠偏'), node('pre', text));
+    for (const text of task.pending_messages) record.append(node('h3', '待处理追问'), node('pre', text));
     if (task.plan.length) {
       record.append(node('h3', '执行计划'));
       const mark = { done: '✓', doing: '●', pending: '○' };
@@ -261,8 +282,10 @@ async function inspect(id, update = false) {
     }
     record.append(actions(task, true));
     $('follow').hidden = task.archived || task.cancelling || !!task.successor || ['cancelled', 'queued'].includes(task.status);
+    $('mode').hidden = task.status !== 'running';
     if (!update) {
       $('message').value = '';
+      $('mode').value = 'queue';
       $('detail').showModal();
     }
   } catch (error) { notify(error.message); }
@@ -273,12 +296,19 @@ function updateItems() {
   items.forEach((item, index) => {
     item.querySelector('legend').textContent = `任务 ${index + 1}`;
     item.querySelector('.remove').hidden = items.length === 1;
-    const select = item.querySelector('select');
-    const selected = select.value;
+    const panel = item.querySelector('.dependencies');
+    const selected = new Set([...panel.querySelectorAll('input:checked')].map(el => el.value));
     item.querySelector('.dep').hidden = !index;
-    select.replaceChildren(new Option('无，直接排队', ''));
-    for (let i = 0; i < index; i++) select.add(new Option(`任务 ${i + 1}`, items[i].id));
-    if ([...select.options].some(entry => entry.value === selected)) select.value = selected;
+    panel.replaceChildren();
+    for (let i = 0; i < index; i++) {
+      const label = node('label');
+      const checkbox = node('input');
+      checkbox.type = 'checkbox';
+      checkbox.value = items[i].id;
+      checkbox.checked = selected.has(items[i].id);
+      label.append(checkbox, `任务 ${i + 1}`);
+      panel.append(label);
+    }
   });
   $('add').disabled = items.length >= 16;
 }
@@ -299,10 +329,29 @@ document.querySelectorAll('[data-tab]').forEach(tab => {
   tab.onclick = () => { state.tab = tab.dataset.tab; render(); };
 });
 $('workspace').onchange = render;
+$('routing').onchange = async event => {
+  const control = event.target;
+  const target = control.value;
+  control.disabled = true;
+  state.savingRoute = true;
+  try {
+    await api('action', { action: 'target', args: { target } });
+    notify(target ? '已开启必派发，主会话的直接文件编辑将受限' : '已恢复按需派发');
+  } catch (error) { notify(error.message); }
+  finally {
+    state.savingRoute = false;
+    state.routes = null;
+    control.disabled = false;
+    await refresh();
+  }
+};
 $('refresh').onclick = refresh;
 $('new').onclick = () => {
   options($('target'), state.folders);
-  if (state.folders.includes($('workspace').value)) $('target').value = $('workspace').value;
+  if (state.target === 'auto') $('target').add(new Option('按任务自动选择', ''));
+  $('target').value = state.target === 'auto' ? '' : state.folders.includes(state.target) ? state.target : state.folders[0];
+  if (!state.target && state.folders.includes($('workspace').value)) $('target').value = $('workspace').value;
+  $('target').required = state.target !== 'auto';
   $('items').replaceChildren();
   $('create').showModal();
   addItem();
@@ -312,9 +361,10 @@ $('briefs').onsubmit = event => {
   event.preventDefault();
   const items = [...$('items').children];
   const tasks = items.map(item => {
-    const selected = item.querySelector('select').value;
-    const task = { title: item.querySelector('input').value, brief: item.querySelector('textarea').value, workspace: $('target').value };
-    if (selected) task.depends_on_index = [items.findIndex(other => other.id === selected)];
+    const selected = [...item.querySelectorAll('.dependencies input:checked')];
+    const task = { title: item.querySelector('input[name=title]').value, brief: item.querySelector('textarea').value };
+    if ($('target').value) task.workspace = $('target').value;
+    if (selected.length) task.depends_on_index = selected.map(el => items.findIndex(other => other.id === el.value));
     return task;
   });
   if (tasks.length === 1) mutate('launch', tasks[0], '任务已入队');
@@ -322,7 +372,8 @@ $('briefs').onsubmit = event => {
 };
 $('follow').onsubmit = event => {
   event.preventDefault();
-  mutate('message', { task_id: state.selected, message: $('message').value }, '已提交追问');
+  const mode = $('mode').hidden ? 'queue' : $('mode').value;
+  mutate('message', { task_id: state.selected, message: $('message').value, mode }, mode === 'steer' ? '已提交纠偏' : '已提交追问');
 };
 host.onWorkspaceChange?.(paths => { state.paths = paths; refresh(); });
 host.getWorkspaceUris?.().then(paths => { state.paths = paths; refresh(); });
