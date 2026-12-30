@@ -14,6 +14,10 @@ const prompt = input.message.content;
 if (input.event !== 'user' || !args.includes('--no-server') || !process.env.AGY_MINI_RUN) process.exit(2);
 emit('step_update', { step_type: 'tool_call', tool_info: { name: 'view_file' } });
 if (prompt.includes('SLOW_FIXTURE')) await wait(10000);
+if ((prompt.includes('RETRY_FIXTURE') && index < 0) || prompt.includes('OUTAGE_FIXTURE')) {
+  emit('result', { status: 'ERROR', error: { code: 429, message: '为测试模拟限流' } });
+  process.exit(1);
+}
 if (prompt.includes('FAIL_FIXTURE')) {
   emit('result', { status: 'ERROR', error: 'fixture exception' });
   process.exit(1);

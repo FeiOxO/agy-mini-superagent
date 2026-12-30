@@ -12,6 +12,15 @@ const id = prefix => `${prefix}-${randomUUID().slice(0, 13)}`;
 const week = 7 * 24 * 3600 * 1000;
 const parse = row => JSON.parse(row.doc);
 
+function retryDelays(value = '15000,30000,60000') {
+  if (value === 'off') return [];
+  const delays = value.split(',').map(Number);
+  if (delays.length > 10 || delays.some(ms => !Number.isSafeInteger(ms) || ms < 1 || ms > 3600000)) {
+    throw new Error('AGY_MINI_RETRY_MS 需为逗号分隔的毫秒数，或 off');
+  }
+  return delays;
+}
+
 export function requireText(value, field, limit = 12000) {
   if (typeof value !== 'string' || !value.trim() || value.length > limit || value.includes('\0')) {
     throw new Error(`${field} 需要 1–${limit} 个字符`);
@@ -84,6 +93,11 @@ export class Ledger {
       throw new Error('AGY_MINI_WORKERS 需为 1–16 的整数');
     }
     this.maxWorkers = maxWorkers;
+    this.maxTasks = Number(process.env.AGY_MINI_MAX_TASKS || 64);
+    if (!Number.isSafeInteger(this.maxTasks) || this.maxTasks < 1) {
+      throw new Error('AGY_MINI_MAX_TASKS 需为正整数');
+    }
+    this.retryDelays = retryDelays(process.env.AGY_MINI_RETRY_MS);
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(file);
     this.db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;');
@@ -172,31 +186,57 @@ export class Ledger {
       ON CONFLICT(id) DO UPDATE SET doc=excluded.doc`).run(task.task_id, task.owner, JSON.stringify(task));
   }
 
+  sessionCount(owner) {
+    return this.db.prepare('SELECT count(*) AS n FROM tasks WHERE owner=?').get(owner).n;
+  }
+
+  card(task, full = false) {
+    const card = publicTask(task, full);
+    if (task.status === 'queued') {
+      card.blocked_by = task.depends_on.filter(ref => this.get(task.owner, ref).status !== 'done');
+    }
+    return card;
+  }
+
   list(scope, { archived = false, candidates = false, path, limit = 200 } = {}) {
     const selected = path ? workspace(scope, path) : '';
     const tasks = [];
-    for (const row of this.db.prepare('SELECT doc FROM tasks WHERE owner=? ORDER BY rowid DESC').iterate(scope.owner)) {
+    const order = candidates ? "json_extract(doc,'$.finished_at') DESC, rowid DESC" : 'rowid DESC';
+    for (const row of this.db.prepare(`SELECT doc FROM tasks WHERE owner=? ORDER BY ${order}`).iterate(scope.owner)) {
       const task = parse(row);
       if (selected && task.workspace !== selected) continue;
       if (!archived && task.archived) continue;
-      if (candidates && (active(task) || !task.conversation_id || task.successor || task.status === 'cancelled')) continue;
-      tasks.push(publicTask(task));
+      if (candidates && (active(task) || !task.conversation_id || task.successor || task.status === 'cancelled' ||
+          task.finished_at < Date.now() - week)) continue;
+      const card = this.card(task);
+      if (candidates) {
+        card.brief = task.brief.slice(0, 600);
+        card.summary = task.summary.slice(0, 600);
+      }
+      tasks.push(card);
       if (tasks.length === limit) break;
     }
     const running = this.db.prepare("SELECT count(*) AS n FROM tasks WHERE status='running'").get().n;
-    return { version, max_workers: this.maxWorkers, running, total: tasks.length, tasks };
+    return {
+      version, max_workers: this.maxWorkers, running, total: tasks.length, tasks,
+      session_tasks: this.sessionCount(scope.owner), max_tasks_per_session: this.maxTasks
+    };
   }
 
   launch(scope, inputs, batch = false) {
     if (!array(inputs, 'tasks').length) throw new Error('请提供 1–16 项任务');
     return this.transaction(() => {
+      const used = this.sessionCount(scope.owner);
+      if (used + inputs.length > this.maxTasks) {
+        throw new Error(`本会话累计派发上限为 ${this.maxTasks} 项，已使用 ${used} 项。可续派已有任务或新建主会话`);
+      }
       const batchId = batch ? id('b') : null;
       const created = [];
       for (const input of inputs) {
         const title = requireText(input.title, 'title', 120);
         const brief = requireText(input.brief, 'brief');
         const source = input.handoff_from ? this.get(scope.owner, input.handoff_from) : null;
-        const directory = workspace(scope, input.workspace ?? source?.workspace);
+        const directory = workspace(scope, input.workspace ?? input.cwd ?? source?.workspace);
         const deps = new Set(array(input.depends_on, 'depends_on'));
         for (const ref of deps) this.get(scope.owner, ref);
         for (const index of array(input.depends_on_index, 'depends_on_index')) {
@@ -225,7 +265,7 @@ export class Ledger {
         this.save(task);
         created.push(task);
       }
-      return { batch_id: batchId, tasks: created.map(task => publicTask(task)) };
+      return { batch_id: batchId, tasks: created.map(task => this.card(task)) };
     });
   }
 
@@ -276,7 +316,7 @@ export class Ledger {
       } else {
         throw new Error('未知操作');
       }
-      return publicTask(task);
+      return this.card(task);
     });
   }
 
@@ -288,6 +328,10 @@ export class Ledger {
     delete task.finished_at;
     delete task.started_at;
     delete task.activity;
+    delete task.retry_at;
+    delete task.retry_health;
+    delete task.cancel_reason;
+    delete task.error_code;
   }
 
   // Claiming the worker slot and validating dependencies share one write lock.
@@ -301,7 +345,7 @@ export class Ledger {
         const previous = task.depends_on.map(ref => this.get(task.owner, ref));
         if (!previous.every(dep => dep.status === 'done')) continue;
         task.status = 'running';
-        task.attempt++;
+        if (!task.retry_at) task.attempt++;
         task.run = randomUUID();
         task.runner_pid = pid;
         task.started_at = Date.now();
@@ -317,7 +361,10 @@ export class Ledger {
     const queue = this.db.prepare("SELECT doc FROM tasks WHERE status='queued' ORDER BY rowid").all().map(parse);
     for (const task of queue) {
       const failed = task.depends_on.map(ref => this.get(task.owner, ref)).find(dep => !active(dep) && dep.status !== 'done');
-      if (failed) this.finish(task, 'cancelled', `前置任务 ${failed.task_id} 未成功（${failed.status}）`);
+      if (failed) {
+        task.error_code = 'DEPENDENCY_FAILED';
+        this.finish(task, 'cancelled', `前置任务 ${failed.task_id} 未成功（${failed.status}）`);
+      }
     }
   }
 
@@ -363,11 +410,48 @@ export class Ledger {
     task.reports = task.reports.slice(-60);
   }
 
+  // Keep the slot throughout backoff. A new run token fences off late hooks from the failed CLI.
+  scheduleRetry(job, reason) {
+    return this.transaction(() => {
+      const task = this.get(job.owner, job.task_id);
+      const attempts = task.retry_health?.attempts ?? 0;
+      const delay = this.retryDelays[attempts];
+      if (!delay || task.status !== 'running' || task.run !== job.run || task.cancelling || task.pendingReport) return null;
+      const now = Date.now();
+      task.retry_at = now + delay;
+      task.retry_health = {
+        attempts: attempts + 1, since: task.retry_health?.since ?? now, last_error: reason.slice(0, 300)
+      };
+      task.run = randomUUID();
+      task.activity = '等待自动续跑';
+      task.summary = `临时故障，等待第 ${attempts + 1} 次续跑`;
+      this.record(task, { status: 'progress', summary: task.summary, detail: task.retry_health.last_error });
+      this.save(task);
+      return { ...task, dependencies: job.dependencies };
+    });
+  }
+
+  resumeRetry(job) {
+    return this.transaction(() => {
+      const task = this.get(job.owner, job.task_id);
+      if (task.status !== 'running' || task.run !== job.run || task.cancelling || !task.retry_at || task.retry_at > Date.now()) {
+        return null;
+      }
+      delete task.retry_at;
+      task.activity = '正在续跑';
+      task.summary = '';
+      this.save(task);
+      return { ...task, dependencies: job.dependencies };
+    });
+  }
+
   complete(job, result) {
     return this.transaction(() => {
       const task = this.get(job.owner, job.task_id);
       if (task.status !== 'running' || task.run !== job.run) return false;
-      const final = task.cancelling ? { status: 'cancelled', summary: '已取消' } : task.pendingReport ?? result;
+      let final = result;
+      if (task.pendingReport && ['ended', 'done'].includes(result.status)) final = task.pendingReport;
+      if (task.cancelling) final = { status: 'cancelled', summary: task.cancel_reason || '已取消' };
       this.finish(task, final.status, final.summary, final.detail);
       this.cancelDependents();
       return true;
@@ -378,11 +462,13 @@ export class Ledger {
     task.status = status;
     task.finished_at = Date.now();
     task.summary = summary.slice(0, 2000);
+    if (status === 'cancelled') task.cancel_reason = task.summary;
     this.record(task, { status, summary: task.summary, detail: detail.slice(0, 16000) });
     delete task.pendingReport;
     delete task.run;
     delete task.runner_pid;
     delete task.activity;
+    delete task.retry_at;
     task.cancelling = false;
     if (task.pendingMessages.length && task.conversation_id && ['done', 'ended'].includes(status)) {
       task.prompt = task.pendingMessages.shift();
@@ -409,7 +495,15 @@ export class Ledger {
     return this.transaction(() => {
       const running = this.db.prepare("SELECT doc FROM tasks WHERE status='running'").all().map(parse);
       for (const task of running) {
-        if (!alive(task.runner_pid)) this.finish(task, 'interrupted', '调度进程退出，请确认文件状态后重试');
+        if (alive(task.runner_pid)) continue;
+        if (task.cancelling) this.finish(task, 'cancelled', task.cancel_reason || '已取消');
+        else if (task.retry_at) {
+          // During backoff the previous child has exited and the next prompt hasn't been sent.
+          task.status = 'queued';
+          delete task.run;
+          delete task.runner_pid;
+          this.save(task);
+        } else this.finish(task, 'interrupted', '调度进程退出，请确认文件状态后重试');
       }
       this.cancelDependents();
       const old = this.db.prepare(`SELECT doc FROM tasks WHERE status NOT IN ('running','queued')

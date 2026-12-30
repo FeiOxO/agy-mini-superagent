@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { basename } from 'node:path';
-import { active, publicTask } from './ledger.mjs';
+import { active } from './ledger.mjs';
 import { startRunner } from './worker.mjs';
 
 const text = description => ({ type: 'string', description });
@@ -10,6 +10,7 @@ const task_id = text('本会话派发的任务 ID');
 const workspace = text('工作区绝对路径或唯一的文件夹名，默认使用当前工作区');
 const spec = {
   title: text('简短任务标题'), brief: text('工作目标、文件范围、限制和验收方式'), workspace,
+  cwd: text('工作区内已有目录的绝对路径。同时提供 workspace 时以 workspace 为准'),
   model: text('可选的 agy 模型 ID'), agent_preset: text('可选的 agy agent 名称'),
   depends_on: array(task_id), handoff_from: text('同目录已结束的任务 ID，复用子会话并创建新任务'),
   handoff_reason: text('交接理由，复用会话时必填')
@@ -28,7 +29,7 @@ export const tools = [
   }, ['tasks']),
   tool('workspaces', '列出当前会话可选的本机工作目录。'),
   tool('candidates', '查找可以交接的已结束子会话，默认仅当前目录。', {
-    workspace, all_workspaces: { type: 'boolean' }
+    workspace, all_workspaces: { type: 'boolean' }, limit: { type: 'integer', minimum: 1, maximum: 10 }
   }),
   tool('list', '列出当前主会话的派发状态、任务摘要和全局占用。', {
     workspace, include_archived: { type: 'boolean' }
@@ -57,7 +58,7 @@ export async function operate(db, scope, name, args = {}, signal) {
   switch (name) {
     case 'dispatch_launch': {
       if (args.continue_task_id) {
-        if (args.depends_on?.length || args.handoff_from || args.workspace || args.model || args.agent_preset) {
+        if (args.depends_on?.length || args.handoff_from || args.workspace || args.cwd || args.model || args.agent_preset) {
           throw new Error('续派沿用原任务设置，请只填写 continue_task_id、title 和 brief');
         }
         return operate(db, scope, 'dispatch_message', { task_id: args.continue_task_id, message: args.brief });
@@ -71,12 +72,15 @@ export async function operate(db, scope, name, args = {}, signal) {
       await startRunner();
       return batch;
     }
-    case 'dispatch_candidates':
-      return db.list(scope, { candidates: true, path: args.all_workspaces ? undefined : args.workspace ?? scope.roots[0], limit: 15 });
+    case 'dispatch_candidates': {
+      const limit = args.limit ?? 5;
+      if (!Number.isInteger(limit) || limit < 1 || limit > 10) throw new Error('limit 范围为 1–10');
+      return db.list(scope, { candidates: true, path: args.all_workspaces ? undefined : args.workspace ?? scope.roots[0], limit });
+    }
     case 'dispatch_list':
       return db.list(scope, { archived: args.include_archived === true, path: args.workspace });
     case 'dispatch_inspect':
-      return publicTask(db.get(scope.owner, args.task_id), true);
+      return db.card(db.get(scope.owner, args.task_id), true);
     case 'dispatch_message':
     case 'dispatch_cancel':
     case 'dispatch_retry':
@@ -94,7 +98,7 @@ export async function operate(db, scope, name, args = {}, signal) {
       if (!Number.isInteger(timeout) || timeout < 0 || timeout > 60000) throw new Error('timeout_ms 范围为 0–60000');
       const end = Date.now() + timeout;
       while (true) {
-        const tasks = args.task_ids.map(ref => publicTask(db.get(scope.owner, ref)));
+        const tasks = args.task_ids.map(ref => db.card(db.get(scope.owner, ref)));
         if (!tasks.some(active)) return { timed_out: false, tasks };
         if (Date.now() >= end) return { timed_out: true, tasks };
         await delay(Math.min(300, end - Date.now()), undefined, { signal });

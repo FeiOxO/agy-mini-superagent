@@ -12,11 +12,11 @@ import { parseResult } from '../src/worker.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
-function harness(t) {
+function harness(t, overrides = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'mini mcp 测试-'));
   const env = {
     ...process.env, AGY_MINI_HOME: dir, AGY_MINI_WORKERS: '2',
-    AGY_MINI_CLI: join(root, 'test', 'fixtures', 'agy.mjs')
+    AGY_MINI_CLI: join(root, 'test', 'fixtures', 'agy.mjs'), ...overrides
   };
   delete env.ANTIGRAVITY_CONVERSATION_ID;
   delete env.AGY_MINI_RUN;
@@ -124,4 +124,50 @@ test('结构化阻塞、非结构化输出和显式失败有各自的结算状�
   assert.equal(parseResult({ status: 'ERROR', error: 'offline' }).status, 'failed');
   assert.equal(parseResult({ status: 'WAITING', response: '请授权' }).status, 'blocked');
   assert.equal(parseResult({ status: 'INTERRUPTED' }).status, 'interrupted');
+});
+
+test('只有 CLI 瞬时错误自动重试，业务失败和权限问题交给主会话', () => {
+  for (const error of ['HTTP 408', 'server returned status code: 503', 'ECONNRESET', '429 Too Many Requests']) {
+    assert.equal(parseResult({ status: 'ERROR', error }).retryable, true);
+  }
+  for (const error of ['HTTP 401', 'HTTP 403', 'cannot read file at line 502', 'invalid model']) {
+    assert.equal(parseResult({ status: 'ERROR', error }).retryable, false);
+  }
+  for (const status of ['WAITING', 'CANCELED', 'INTERRUPTED']) {
+    assert.ok(!parseResult({ status, error: 'HTTP 429' }).retryable);
+  }
+  const failure = { status: 'failed', summary: 'HTTP 503' };
+  assert.ok(!parseResult({ status: 'SUCCESS', structured_output: failure }).retryable);
+});
+
+test('自动续跑保留会话和前置关系，耗尽重试后只发送一份批报', { timeout: 20000 }, async t => {
+  const { call, hook } = harness(t, { AGY_MINI_RETRY_MS: '40,60' });
+  const batch = await call('launch_many', { tasks: [
+    { title: '短期限流', brief: 'RETRY_FIXTURE' },
+    { title: '依赖任务', brief: '汇总', depends_on_index: [0] },
+    { title: '持续故障', brief: 'OUTAGE_FIXTURE' }
+  ] });
+  const task_ids = batch.tasks.map(task => task.task_id);
+  const result = await call('wait', { task_ids, timeout_ms: 14000 });
+  assert.deepEqual(result.tasks.map(task => task.status), ['done', 'done', 'failed']);
+  assert.equal(result.tasks[0].summary, '续派完成');
+  assert.equal(result.tasks[0].retry_health.attempts, 1);
+  assert.equal(result.tasks[2].retry_health.attempts, 2);
+  assert.equal(result.tasks[2].report_count, 3);
+  assert.ok(hook('PreInvocation').injectSteps);
+  assert.deepEqual(hook('PreInvocation'), {});
+});
+
+test('退避中取消会停止续跑', { timeout: 15000 }, async t => {
+  const { call } = harness(t, { AGY_MINI_RETRY_MS: '60000' });
+  const { task_id } = await call('launch', { title: '等待重试', brief: 'OUTAGE_FIXTURE' });
+  for (let i = 0; i < 50; i++) {
+    if ((await call('inspect', { task_id })).retry_at) break;
+    await delay(100);
+  }
+  assert.ok((await call('inspect', { task_id })).retry_at);
+  await call('cancel', { task_id });
+  const result = await call('wait', { task_ids: [task_id], timeout_ms: 5000 });
+  assert.equal(result.tasks[0].status, 'cancelled');
+  assert.ok(!result.tasks[0].retry_at);
 });

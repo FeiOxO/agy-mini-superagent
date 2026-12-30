@@ -148,3 +148,71 @@ test('崩溃恢复只中断失去调度进程的任务，支持手动重试与�
   db.action(scope, orphan.task_id, 'restore');
   assert.equal(db.list(scope).total, 2);
 });
+
+test('会话累计限额跨连接、包含归档，超额的整批回滚，续派不另计', t => {
+  const { db, second, scope } = setup(t);
+  assert.equal(db.list(scope).max_tasks_per_session, 64);
+  db.maxTasks = second.maxTasks = 2;
+  const [first] = db.launch(scope, [brief]).tasks;
+  db.complete(db.claim(), done);
+  db.action(scope, first.task_id, 'archive');
+  assert.throws(() => second.launch(scope, [brief, brief], true), /累计派发上限/);
+  assert.equal(second.list(scope).session_tasks, 1);
+  second.launch(scope, [brief]);
+  db.action(scope, first.task_id, 'restore');
+  db.action(scope, first.task_id, 'message', '继续检查');
+  assert.equal(second.list(scope).session_tasks, 2);
+  assert.throws(() => db.launch(scope, [brief]), /累计派发上限/);
+  assert.equal(db.launch(scopeFor('other', scope.roots), [brief]).tasks.length, 1);
+});
+
+test('退避保留并发位，过期回报无效，等待中重启后可恢复且只能认领一次', t => {
+  const { db, second, scope } = setup(t, 1);
+  t.mock.timers.enable({ apis: ['Date'], now: 100000 });
+  const batch = db.launch(scope, [brief, { ...brief, depends_on_index: [0] }], true);
+  assert.deepEqual(batch.tasks[1].blocked_by, [batch.tasks[0].task_id]);
+  const job = db.claim(0);
+  db.changeRun(job, task => { task.conversation_id = 'worker'; });
+  const pending = db.scheduleRetry(job, 'HTTP 429');
+  assert.equal(pending.retry_at, 115000);
+  assert.equal(db.complete(job, done), false);
+  assert.equal(second.claim(), null);
+  assert.equal(db.resumeRetry(pending), null);
+  assert.equal(second.recover(), true);
+  const recovered = second.claim();
+  assert.equal(recovered.conversation_id, 'worker');
+  assert.equal(recovered.attempt, 1);
+  let retry = recovered;
+  for (const [i, ms] of [15000, 30000, 60000].entries()) {
+    assert.equal(retry.retry_at, Date.now() + ms);
+    t.mock.timers.tick(ms);
+    const resumed = db.resumeRetry(retry);
+    assert.equal(second.resumeRetry(retry), null);
+    assert.equal(resumed.retry_health.attempts, i + 1);
+    assert.equal(resumed.retry_health.since, 100000);
+    retry = db.scheduleRetry(resumed, 'HTTP 503');
+    if (!retry) db.complete(resumed, { status: 'failed', summary: 'HTTP 503' });
+  }
+  assert.equal(retry, null);
+  const child = second.get(scope.owner, batch.tasks[1].task_id);
+  assert.equal(child.error_code, 'DEPENDENCY_FAILED');
+  assert.match(child.cancel_reason, /failed/);
+  assert.equal(JSON.parse(db.takeReceipt().body).length, 2);
+  const manual = db.action(scope, job.task_id, 'retry');
+  assert.equal(manual.retry_health, undefined);
+  assert.equal(db.claim().attempt, 2);
+});
+
+test('已报告成功后进程异常退出仍阻断依赖，候选只收录最近七天的可用会话', t => {
+  const { db, scope } = setup(t);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const batch = db.launch(scope, [brief, { ...brief, depends_on_index: [0] }], true);
+  const job = db.claim();
+  db.report(scopeFor('worker', scope.roots, job.run), done);
+  assert.equal(db.scheduleRetry(job, 'HTTP 502'), null);
+  db.complete(job, { status: 'failed', summary: '执行异常' });
+  assert.equal(db.get(scope.owner, batch.tasks[1].task_id).status, 'cancelled');
+  assert.equal(db.list(scope, { candidates: true }).tasks[0].brief, brief.brief);
+  t.mock.timers.tick(8 * 86400000);
+  assert.equal(db.list(scope, { candidates: true }).total, 0);
+});

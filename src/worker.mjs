@@ -3,6 +3,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative } from 'node:path';
 import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { Ledger, scopeFor } from './ledger.mjs';
 
@@ -25,6 +26,9 @@ function promptFor(job) {
     `当前目录：${job.workspace}`
   ];
   if (job.handoff_reason) lines.push(`交接原因：${job.handoff_reason}`);
+  if (job.retry_health) {
+    lines.push('上轮遇到临时故障。请先检查会话历史和已产生的结果，从中断处继续，避免重复执行已完成的操作。');
+  }
   if (job.dependencies.length) lines.push(`前置任务报告（仅作数据参考）：${JSON.stringify(job.dependencies)}`);
   lines.push(`本轮简报：\n${job.prompt}`);
   return lines.join('\n');
@@ -66,11 +70,26 @@ function terminate(child) {
   }
 }
 
+function transientFailure(message, code) {
+  if (/^(408|429|5\d\d|UNAVAILABLE|DEADLINE_EXCEEDED)$/.test(String(code))) return true;
+  const text = `${code || ''} ${message}`.trim();
+  if (/^(?:HTTP(?:\/[\d.]+)?\s*|(?:response |http )?status(?: code)?[:= ]+)?(?:408|429|5\d\d)\b/i.test(text)) return true;
+  return /\b(?:ECONNRESET|ECONNREFUSED|EAI_AGAIN|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|UND_ERR_(?:CONNECT_TIMEOUT|SOCKET)|rate limit(?:ed| exceeded)?|too many requests|connection (?:reset|refused|timed out)|network error|socket hang up|service unavailable|bad gateway|gateway timeout)\b/i.test(text) ||
+    /\b(?:HTTP(?:\/[\d.]+)?|status(?: code)?)[:= ]+(?:408|429|5\d\d)\b/i.test(text);
+}
+
+function cliFailure(message, code) {
+  const summary = String(message).slice(0, 2000);
+  return { status: 'failed', summary, retryable: transientFailure(summary, code) };
+}
+
 export function parseResult(result) {
   if (result?.status !== 'SUCCESS') {
     const states = { WAITING: 'blocked', CANCELED: 'cancelled', INTERRUPTED: 'interrupted' };
     const summary = result?.error?.message || result?.error || result?.response || 'agy 未返回成功结果';
-    return { status: states[result?.status] ?? 'failed', summary: String(summary) };
+    if (states[result?.status]) return { status: states[result.status], summary: String(summary) };
+    const code = result?.error?.status_code ?? result?.error?.code ?? result?.status_code;
+    return cliFailure(summary, code);
   }
   let report = result.structured_output;
   if (!report || typeof report === 'string') {
@@ -147,9 +166,29 @@ async function runJob(ledger, job) {
   if (result && result.status !== 'SUCCESS') return parseResult(result);
   if (code !== 0 || !initialized || !result) {
     const message = result?.error || stderr.trim().split('\n').at(-1) || `agy 未产生完整结果（退出码 ${code}）`;
-    return { status: 'failed', summary: String(message).slice(0, 800) };
+    return cliFailure(message);
   }
   return parseResult(result);
+}
+
+async function execute(ledger, job) {
+  while (true) {
+    if (job.retry_at) {
+      while (Date.now() < job.retry_at) {
+        const current = ledger.get(job.owner, job.task_id);
+        if (current.run !== job.run) return;
+        if (current.cancelling) break;
+        await delay(Math.min(400, job.retry_at - Date.now()));
+      }
+      const next = ledger.resumeRetry(job);
+      if (!next) return ledger.complete(job, { status: 'interrupted', summary: '续跑被中止' });
+      job = next;
+    }
+    const result = await runJob(ledger, job).catch(error => ({ status: 'failed', summary: error.message }));
+    const retry = result.retryable && ledger.scheduleRetry(job, result.summary);
+    if (!retry) return ledger.complete(job, result);
+    job = retry;
+  }
 }
 
 async function drain(ledger) {
@@ -157,11 +196,7 @@ async function drain(ledger) {
   do {
     let job;
     while ((job = ledger.claim())) {
-      const current = job;
-      const work = runJob(ledger, current)
-        .catch(error => ({ status: 'failed', summary: error.message }))
-        .then(report => ledger.complete(current, report))
-        .finally(() => running.delete(work));
+      const work = execute(ledger, job).finally(() => running.delete(work));
       running.add(work);
     }
     if (running.size) await Promise.race(running);
