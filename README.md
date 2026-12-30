@@ -6,7 +6,9 @@
 
 在反重力桌面端打开一个本地项目和一个新会话。从辅助面板打开 **派发工作台**，点 **＋ 派发**，填写工作目录、任务标题和要求。点 **添加并行任务** 可创建批次。前置任务选项决定执行顺序。
 
-也可以在主会话输入以下请求。
+也可以在主会话连续发送多条 `/dispatch`。每条默认创建独立任务，主会话确认派发后即可处理下一条消息。子会话在后台并行执行，结算后回报。反重力在主会话生成回复时会暂存新消息。要在主会话忙碌时直接提交任务，点侧栏的 **＋ 派发**。
+
+以下请求会创建一个批次。
 
 ```text
 /dispatch 并行做两项只读检查。一项找 README 过时的安装说明，另一项找缺少测试的模块。
@@ -29,7 +31,7 @@ agy plugin list --json
 agy plugin validate "$env:USERPROFILE\.gemini\config\plugins\agy-mini-superagent" --strict
 ```
 
-使用 `.\install.ps1 -NodePath 'D:\node\node.exe'` 指定运行时。仅打包用 `.\install.ps1 -PackOnly`。便携 ZIP 位于 `dist`，解压后可再次运行安装器。已有 0.1.0 时等任务结束，运行 `.\install.ps1 -Update`。首次启动 0.2.0 时会自动升级 SQLite 账本，保留任务、报告和待投递回执。升级后的账本需要 0.2.0 或更高版本。
+使用 `.\install.ps1 -NodePath 'D:\node\node.exe'` 指定运行时。仅打包用 `.\install.ps1 -PackOnly`。便携 ZIP 位于 `dist`，解压后可再次运行安装器。已有旧版时等任务结束，运行 `.\install.ps1 -Update`。从 0.1.0 升级时自动迁移 SQLite 账本，保留任务、报告和待投递回执。0.2.0 与 0.2.1 共用账本版本 2。
 
 桌面端从辅助面板加载 Sidecar。CLI 也能用派发工具。若旧会话尚未加载插件，请新建会话，检查插件列表中的 `agy-mini-superagent` 是否启用。
 
@@ -45,8 +47,8 @@ agy plugin validate "$env:USERPROFILE\.gemini\config\plugins\agy-mini-superagent
 | `dispatch_inspect` | 按 `task_id` 查看简报、计划、待处理追问和最近 60 条报告。 |
 | `dispatch_message` | 传 `task_id`、`message` 追问或续派。`mode` 默认为 `queue`，`steer` 在当前轮的下一次 `PreInvocation` 注入。 |
 | `dispatch_cancel` | 取消排队任务或终止执行中的本轮进程。可附 `reason`。已经写入的文件需另行检查。 |
-| `dispatch_wait` | 传 `task_ids`，默认等 15 秒，`timeout_ms` 上限 60000。 |
-| `dispatch_report` | 执行会话提交 `progress`、`done`、`blocked` 或 `failed`。进度可附 `plan`。进程退出后结算终态，缺少报告时读取 CLI 结构化结果。 |
+| `dispatch_wait` | 传 `task_ids`。聊天中默认立即返回快照，`pending` 表示仍有在途任务。仅在当前消息明确要求同步等待时传 `wait_for_completion: true`，默认等 15 秒，`timeout_ms` 上限 60000。 |
+| `dispatch_report` | 执行会话在权限允许时可提交 `progress` 和 `plan`。默认从 CLI 结构化最终回答接收结果，兼容已有会话提交的 `done`、`blocked` 或 `failed`。 |
 
 例如，以下参数让第三项等待前两项。
 
@@ -63,6 +65,7 @@ agy plugin validate "$env:USERPROFILE\.gemini\config\plugins\agy-mini-superagent
 ## 调度与回报
 
 - 每项任务有独立的 `agy --no-server` 进程和会话，多个任务可以共享目录。并行修改应划分文件范围，或用依赖排序。需要交互授权时可能返回受阻或失败。每轮最长 60 分钟。
+- 若 `dispatch_report` 被拒且缺少最终结果，工作台将本轮标为受阻。CLI 以空成功结束且事件流缺少原因时，插件只核对该子会话日志末尾最多 4096 字节中的最后一条事件，按时间和错误类型识别本轮拒绝。账本仅记录受阻说明。
 - 默认全局 6 个并发位，按登记先后认领已就绪的任务。等待依赖时释放并发位。每主会话默认 64 个名额，统计活跃任务和 24 小时内更新过的未归档结算任务。归档可释放名额。整批超限时全部拒绝。
 - 仅 `done` 放行依赖。前置任务失败、受阻或取消会连带取消后续排队任务。先处理前置条件，再从侧栏重试。中断任务需要手动重试。
 - CLI 报告 HTTP 408、429、5xx 或可识别的网络瞬时错误时，保留并发位，按 15、30、60 秒退避，已有子会话时原地续跑。`retry_at` 和 `retry_health` 可查预计时间、次数及最近故障。等待期间可取消。业务失败、权限阻塞和目录准备失败直接回报。自动续跑可能遇到部分已生效的操作，执行端会先核对已有成果。

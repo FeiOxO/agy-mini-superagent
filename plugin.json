@@ -1,7 +1,7 @@
 {
   "name": "agy-mini-superagent",
   "displayName": "Mini Superagent · 派发工作台",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "把任务派给独立的 Antigravity 会话，在侧栏查看并发、依赖、报告和批次进度，支持追问、取消、重试和归档。",
   "keywords": ["agents", "dispatch", "orchestration", "task-board"],
   "suggestedPrompts": [

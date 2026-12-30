@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 export const dataFile = join(process.env.AGY_MINI_HOME || join(homedir(), '.agy-mini-superagent'), 'dispatch.sqlite');
-export const version = '0.2.0';
+export const version = '0.2.1';
 export const active = task => ['running', 'queued'].includes(task.status);
 const id = prefix => `${prefix}-${randomUUID().slice(0, 13)}`;
 const week = 7 * 24 * 3600 * 1000;
@@ -235,7 +235,7 @@ export class Ledger {
   routeHint(owner) {
     const route = this.db.prepare('UPDATE routing SET pending=0 WHERE owner=? AND pending=1 RETURNING target').get(owner);
     if (!route) return '';
-    if (route.target) return '本主会话已开启必派发。除纯问答外，使用 dispatch_launch 或 dispatch_launch_many 将工作交给子会话，核对回报并汇总。';
+    if (route.target) return '本主会话已开启必派发。除纯问答外，使用 dispatch_launch 或 dispatch_launch_many 将工作交给子会话。派完简短确认并结束本轮，收到回执再核对和汇总。';
     return '本主会话已关闭必派发。请按当前用户要求选择直接处理或派发。';
   }
 
