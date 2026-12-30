@@ -1,0 +1,79 @@
+# Mini Superagent · 反重力派发工作台
+
+从主会话派出后台任务，继续自己的工作。用中文侧栏看任务进展，按任务追问或处理失败。执行端使用本机的 Antigravity CLI，沿用本机反重力账号、模型额度和权限策略。
+
+## 开始使用
+
+在反重力桌面端打开一个本地项目和一个新会话。从辅助面板打开 **派发工作台**，点 **＋ 派发**，填写工作目录、任务标题和要求。点 **添加并行任务** 可创建批次。前置任务选项决定执行顺序。
+
+也可以在主会话输入以下请求。
+
+```text
+/dispatch 并行做两项只读检查。一项找 README 过时的安装说明，另一项找缺少测试的模块。
+把结果交给第三项汇总，第三项要等前两项都成功后再开始。把批次号发给我。
+```
+
+点击标题可看完整简报、子会话 ID、计划、历次报告和追问入口。执行中收到的追问会排到下一轮。工作台的 **待处理** 筛选收集失败、受阻、中断和缺少明确结论的任务。
+
+## 安装和校验
+
+验证环境为 Windows、Antigravity 桌面端 2.43.1、`agy` 1.6.4、Node.js 24.22.1。需要支持 `node:sqlite` 的 Node.js 22.13 或更新版本。使用反重力自带的 `sidecar_sdk`，运行时依赖由宿主和 Node 提供。
+
+在源码目录或解压后的插件目录执行以下 PowerShell 命令。安装器会探测可用的 Node，生成便携 ZIP，给本机副本写入运行时的绝对路径并调用反重力安装命令。
+
+```powershell
+.\install.ps1
+agy plugin list --json
+agy plugin validate "$env:USERPROFILE\.gemini\config\plugins\agy-mini-superagent" --strict
+```
+
+使用 `.\install.ps1 -NodePath 'D:\node\node.exe'` 指定运行时。仅打包用 `.\install.ps1 -PackOnly`。便携 ZIP 位于 `dist`，解压后可再次运行安装器。若已有同名版本，先等任务结束，再用 `agy plugin uninstall agy-mini-superagent` 卸载旧版。
+
+桌面端从辅助面板加载 Sidecar。CLI 也能用派发工具。若旧会话尚未加载插件，请新建会话，检查插件列表中的 `agy-mini-superagent` 是否启用。
+
+## 工具和行为
+
+| 调用 | 行为 |
+| --- | --- |
+| `dispatch_launch` | 传 `title` 和 `brief`。返回任务 ID，子会话 ID 在 `agy` 初始化后可查。`continue_task_id` 在原任务上追加简报。 |
+| `dispatch_launch_many` | 一批 1–16 项，先整批校验。`depends_on_index` 从 0 起算，引用本批前面的项。`depends_on` 可引用当前主会话的任务 ID。 |
+| `dispatch_workspaces` | 查看当前会话的本地目录。`workspace` 接受唯一目录名、根目录或其内部目录的绝对路径。 |
+| `dispatch_candidates` | 列出可复用的已结算会话。用 `handoff_from` 及 `handoff_reason` 创建同目录后继任务。 |
+| `dispatch_list` | 查询本会话的任务及全局并发。`include_archived` 包含已归档记录。 |
+| `dispatch_inspect` | 按 `task_id` 查看简报、计划、待处理追问和最近 60 条报告。 |
+| `dispatch_message` | 传 `task_id`、`message` 追问或续派。每次复用相同子会话。 |
+| `dispatch_cancel` | 取消排队任务或终止执行中的本轮进程。已经写入的文件需另行检查。 |
+| `dispatch_wait` | 传 `task_ids`，默认等 15 秒，`timeout_ms` 上限 60000。 |
+| `dispatch_report` | 执行会话提交 `progress`、`done`、`blocked` 或 `failed`。进度可附 `plan`。进程退出后结算终态，缺少报告时读取 CLI 结构化结果。 |
+
+例如，以下参数让第三项等待前两项。
+
+```json
+{
+  "tasks": [
+    { "title": "核对说明", "brief": "只读核对 README 中的安装命令。" },
+    { "title": "检查测试", "brief": "只读列出测试覆盖的主要缺口。" },
+    { "title": "整理建议", "brief": "按影响范围汇总两个检查结果。", "depends_on_index": [0, 1] }
+  ]
+}
+```
+
+## 运行边界
+
+- 每项任务有独立的 `agy --no-server` 进程和会话，多个任务可以共享目录。并行修改应划分文件范围，或用依赖排序。需要交互授权时可能返回受阻或失败。每轮最长 60 分钟。
+- 仅 `done` 放行依赖。前置任务失败或取消会连带取消后续排队任务。在侧栏重试时先处理前置条件。中断任务需要手动重试。
+- 桌面端 Sidecar 通过 Agent API 向原主会话发送报告。批次全部结算后发送一条汇总。若投递暂时失败，收件箱会保留报告，30 秒后可重试，主会话下次运行时也能通过 Hook 获取状态。CLI 独立使用时可用 `dispatch_wait` 和 `dispatch_inspect` 主动读取。跨桌面端与 CLI 的会话跳转取决于宿主的会话可见性，可在任务详情复制 ID 后用 `agy --conversation <ID>` 续接。
+- 本地账本默认位于 `~/.agy-mini-superagent/dispatch.sqlite`，包含简报、目录、报告和会话映射。归档只改变工作台记录的可见性。启动及桌面端运行期间自动归档七天前结算的记录。可用环境变量 `AGY_MINI_HOME` 指定数据目录，`AGY_MINI_WORKERS` 设置并发上限，默认 6，可设 1–16。修改后重启反重力，使后台进程使用一致的设置。
+- 本版聚焦派发、回流和工作台。原 DSH 的输入框 `@` 选择器、每日工作区、语音和完整历史分析页未移植。侧栏提供工作区选择、批次计数、成功率及耗时中位数。
+
+## 开发验证
+
+在 Git 源码仓库运行以下命令。协议测试使用受控 CLI 替身。可选的浏览器验收需要本机反重力 SDK、Playwright 和 Chromium，可用 `PLAYWRIGHT_MODULE` 和 `CHROMIUM_BIN` 指定两者路径。
+
+```powershell
+node --test "test/*.test.mjs"
+node test/sidecar-smoke.mjs
+agy plugin validate . --strict
+```
+
+功能设计参考 wychmod 的 [dsh-mini-superagent](https://github.com/wychmod/dsh-mini-superagent) 0.10.4。源码仓库的 `docs/design.md` 记录了已有方案、适配依据和验收范围。
