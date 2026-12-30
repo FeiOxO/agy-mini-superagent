@@ -1,0 +1,106 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { basename } from 'node:path';
+import { active, publicTask } from './ledger.mjs';
+import { startRunner } from './worker.mjs';
+
+const text = description => ({ type: 'string', description });
+const object = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
+const array = (items, maxItems = 16) => ({ type: 'array', items, maxItems });
+const task_id = text('本会话派发的任务 ID');
+const workspace = text('工作区绝对路径或唯一的文件夹名，默认使用当前工作区');
+const spec = {
+  title: text('简短任务标题'), brief: text('工作目标、文件范围、限制和验收方式'), workspace,
+  model: text('可选的 agy 模型 ID'), agent_preset: text('可选的 agy agent 名称'),
+  depends_on: array(task_id), handoff_from: text('同目录已结束的任务 ID，复用子会话并创建新任务'),
+  handoff_reason: text('交接理由，复用会话时必填')
+};
+const dispatch_context = text('宿主 Hook 自动填入。若宿主提示缺少上下文，使用本会话 SessionStart 提供的值。');
+function tool(name, description, fields = {}, required) {
+  return { name: `dispatch_${name}`, description, inputSchema: object({ ...fields, dispatch_context }, required) };
+}
+
+export const tools = [
+  tool('launch', '立即把任务派给独立的 agy 后台会话并返回任务 ID。continue_task_id 用于续派。', {
+    ...spec, continue_task_id: task_id
+  }, ['title', 'brief']),
+  tool('launch_many', '一次派发 1–16 项任务。depends_on_index 从零起算，只能引用本批前面的任务。批次结束时汇总。', {
+    tasks: { ...array(object({ ...spec, depends_on_index: array({ type: 'integer', minimum: 0 }) }, ['title', 'brief'])), minItems: 1 }
+  }, ['tasks']),
+  tool('workspaces', '列出当前会话可选的本机工作目录。'),
+  tool('candidates', '查找可以交接的已结束子会话，默认仅当前目录。', {
+    workspace, all_workspaces: { type: 'boolean' }
+  }),
+  tool('list', '列出当前主会话的派发状态、任务摘要和全局占用。', {
+    workspace, include_archived: { type: 'boolean' }
+  }),
+  tool('inspect', '查看原简报、子会话 ID、计划和历次报告。', { task_id }, ['task_id']),
+  tool('message', '追问或续派。运行中的任务会在本轮结束后接收追问。', {
+    task_id, message: text('补充要求')
+  }, ['task_id', 'message']),
+  tool('cancel', '取消排队或运行中的任务。', { task_id }, ['task_id']),
+  tool('wait', '有限等待一个或多个任务全部结束。超时返回当前进度。', {
+    task_ids: { ...array(task_id), minItems: 1 }, timeout_ms: { type: 'integer', minimum: 0, maximum: 60000 }
+  }, ['task_ids']),
+  tool('report', '仅执行会话可用。提交进度或终态报告，终态在 agy 进程结束时结算。', {
+    task_id, status: { type: 'string', enum: ['done', 'failed', 'blocked', 'progress'] },
+    summary: text('结论或进度摘要'), detail: text('改动清单、证据和遗留问题'),
+    plan: array(object({ text: text('步骤'), status: { type: 'string', enum: ['pending', 'doing', 'done'] } }, ['text', 'status']), 12)
+  }, ['status', 'summary'])
+];
+
+export async function operate(db, scope, name, args = {}, signal) {
+  if (name === 'dispatch_workspaces') {
+    return { workspaces: scope.roots.map(path => ({ path, title: basename(path) })) };
+  }
+  if (name === 'dispatch_report') return db.report(scope, args);
+  if (db.worker(scope)) throw new Error('执行会话只能查看工作区和提交报告');
+  switch (name) {
+    case 'dispatch_launch': {
+      if (args.continue_task_id) {
+        if (args.depends_on?.length || args.handoff_from || args.workspace || args.model || args.agent_preset) {
+          throw new Error('续派沿用原任务设置，请只填写 continue_task_id、title 和 brief');
+        }
+        return operate(db, scope, 'dispatch_message', { task_id: args.continue_task_id, message: args.brief });
+      }
+      const [task] = db.launch(scope, [args]).tasks;
+      await startRunner();
+      return task;
+    }
+    case 'dispatch_launch_many': {
+      const batch = db.launch(scope, args.tasks, true);
+      await startRunner();
+      return batch;
+    }
+    case 'dispatch_candidates':
+      return db.list(scope, { candidates: true, path: args.all_workspaces ? undefined : args.workspace ?? scope.roots[0], limit: 15 });
+    case 'dispatch_list':
+      return db.list(scope, { archived: args.include_archived === true, path: args.workspace });
+    case 'dispatch_inspect':
+      return publicTask(db.get(scope.owner, args.task_id), true);
+    case 'dispatch_message':
+    case 'dispatch_cancel':
+    case 'dispatch_retry':
+    case 'dispatch_archive':
+    case 'dispatch_restore': {
+      const task = db.action(scope, args.task_id, name.slice('dispatch_'.length), args.message);
+      if (task.status === 'queued') await startRunner();
+      return task;
+    }
+    case 'dispatch_wait': {
+      if (!Array.isArray(args.task_ids) || !args.task_ids.length || args.task_ids.length > 16) {
+        throw new Error('task_ids 需要 1–16 个任务 ID');
+      }
+      const timeout = args.timeout_ms ?? 15000;
+      if (!Number.isInteger(timeout) || timeout < 0 || timeout > 60000) throw new Error('timeout_ms 范围为 0–60000');
+      const end = Date.now() + timeout;
+      while (true) {
+        const tasks = args.task_ids.map(ref => publicTask(db.get(scope.owner, ref)));
+        if (!tasks.some(active)) return { timed_out: false, tasks };
+        if (Date.now() >= end) return { timed_out: true, tasks };
+        await delay(Math.min(300, end - Date.now()), undefined, { signal });
+      }
+    }
+    default:
+      throw new Error('未知派发工具');
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "mini-superagent": {
+    "SessionStart": [
+      { "type": "command", "command": "node ./src/hook.mjs", "timeout": 5 }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": ".*dispatch_.*",
+        "hooks": [{ "type": "command", "command": "node ./src/hook.mjs", "timeout": 5 }]
+      }
+    ],
+    "PreInvocation": [
+      { "type": "command", "command": "node ./src/hook.mjs", "timeout": 5 }
+    ]
+  }
+}

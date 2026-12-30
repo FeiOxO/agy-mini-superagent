@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "ms": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/src/mcp.mjs"],
+      "tools": {
+        "dispatch_launch": { "eager": true },
+        "dispatch_launch_many": { "eager": true },
+        "dispatch_list": { "eager": true }
+      }
+    }
+  }
+}

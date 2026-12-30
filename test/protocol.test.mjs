@@ -1,0 +1,119 @@
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { parseResult } from '../src/worker.mjs';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+
+function harness(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'mini mcp 测试-'));
+  const env = {
+    ...process.env, AGY_MINI_HOME: dir, AGY_MINI_WORKERS: '2',
+    AGY_MINI_CLI: join(root, 'test', 'fixtures', 'agy.mjs')
+  };
+  delete env.ANTIGRAVITY_CONVERSATION_ID;
+  delete env.AGY_MINI_RUN;
+  const hook = (event, extra = {}) => {
+    const input = JSON.stringify({ event, conversationId: 'parent-A', workspacePaths: [dir], ...extra });
+    const result = spawnSync(process.execPath, ['src/hook.mjs'], { cwd: root, env, input, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const start = hook('SessionStart');
+  const message = start.injectSteps[0].systemMessage.systemMessage;
+  const key = message.match(/dispatch_context="([^"]+)"/)[1];
+  const child = spawn(process.execPath, ['src/mcp.mjs'], { cwd: root, env, windowsHide: true });
+  let errors = '';
+  child.stderr.on('data', data => { errors += data; });
+  const replies = new Map();
+  const lines = createInterface({ input: child.stdout });
+  lines.on('line', line => {
+    const { id, result } = JSON.parse(line);
+    replies.get(id)(result);
+    replies.delete(id);
+  });
+  let sequence = 0;
+  function send(method, params = {}) {
+    const id = ++sequence;
+    return new Promise(resolve => {
+      replies.set(id, resolve);
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+  }
+  async function call(name, args = {}) {
+    const result = await send('tools/call', { name: `dispatch_${name}`, arguments: { dispatch_context: key, ...args } });
+    if (result.isError) throw new Error(result.content[0].text);
+    return JSON.parse(result.content[0].text);
+  }
+  t.after(async () => {
+    const closed = once(child, 'close');
+    child.stdin.end();
+    const [code] = await closed;
+    assert.equal(code, 0, errors);
+    rmSync(dir, { recursive: true, force: true, maxRetries: 8 });
+  });
+  return { call, send, hook, key, dir };
+}
+
+test('真实 stdio MCP 握手，Hook 绑定上下文，缺少会话时拒绝读取', { timeout: 10000 }, async t => {
+  const { call, send, hook, key, dir } = harness(t);
+  assert.equal((await send('initialize', { protocolVersion: '2025-06-18' })).protocolVersion, '2025-06-18');
+  assert.equal((await send('tools/list')).tools.length, 10);
+  assert.equal((await call('workspaces')).workspaces[0].path, dir);
+  const result = hook('PreToolUse', { toolName: 'mcp_agy-mini-superagent_ms_dispatch_list', toolArgs: { dispatch_context: 'foreign' } });
+  assert.equal(result.modifiedArgs.dispatch_context, key);
+  await assert.rejects(call('list', { dispatch_context: 'wrong-key' }), /会话上下文/);
+  assert.equal((await call('list')).total, 0);
+});
+
+test('后台批次、进程间并发、会话恢复与收件箱去重', { timeout: 30000 }, async t => {
+  const { call, hook } = harness(t);
+  const batch = await call('launch_many', { tasks: [
+    { title: '第一项', brief: '输出 A' },
+    { title: '消费结果', brief: '输出 B', depends_on_index: [0] },
+    { title: '异常', brief: 'FAIL_FIXTURE' }
+  ] });
+  const task_ids = batch.tasks.map(task => task.task_id);
+  assert.equal(batch.tasks[0].status, 'queued');
+  const second = await call('launch', { title: '另一批工作', brief: '输出 C' });
+  const all = await call('wait', { task_ids: [...task_ids, second.task_id], timeout_ms: 18000 });
+  assert.deepEqual(all.tasks.map(task => task.status), ['done', 'done', 'failed', 'done']);
+  assert.match(all.tasks[2].summary, /fixture exception/);
+  const inspected = await call('inspect', { task_id: task_ids[1] });
+  assert.match(inspected.reports[0].detail, /首次执行完成/);
+  assert.ok(hook('PreInvocation').injectSteps);
+  assert.ok(hook('PreInvocation').injectSteps);
+  assert.deepEqual(hook('PreInvocation'), {});
+  await call('launch', { title: '续派', brief: '再看一次', continue_task_id: task_ids[0] });
+  const followup = await call('wait', { task_ids: [task_ids[0]], timeout_ms: 10000 });
+  assert.equal(followup.tasks[0].conversation_id, all.tasks[0].conversation_id);
+  assert.equal(followup.tasks[0].summary, '续派完成');
+});
+
+test('等待不占住 MCP，另一请求可终止已启动的子进程', { timeout: 20000 }, async t => {
+  const { call } = harness(t);
+  const { task_id } = await call('launch', { title: '取消测试', brief: 'SLOW_FIXTURE' });
+  const waiting = call('wait', { task_ids: [task_id], timeout_ms: 14000 });
+  for (let i = 0; i < 60; i++) {
+    if ((await call('inspect', { task_id })).activity === 'fixture_read') break;
+    await delay(100);
+  }
+  const current = await call('inspect', { task_id });
+  assert.equal(current.activity, 'fixture_read', current.summary);
+  assert.equal((await call('wait', { task_ids: [task_id], timeout_ms: 0 })).timed_out, true);
+  await call('cancel', { task_id });
+  assert.equal((await waiting).tasks[0].status, 'cancelled');
+});
+
+test('结构化阻塞、非结构化输出和显式失败有各自的结算状态', () => {
+  assert.equal(parseResult({ status: 'SUCCESS', response: '{"status":"blocked","summary":"需要权限"}' }).status, 'blocked');
+  assert.equal(parseResult({ status: 'SUCCESS', response: '已返回文本' }).status, 'ended');
+  assert.equal(parseResult({ status: 'ERROR', error: 'offline' }).status, 'failed');
+});

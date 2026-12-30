@@ -1,0 +1,190 @@
+import { spawn, execFile } from 'node:child_process';
+import { existsSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { isAbsolute, join, relative } from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import { Ledger, scopeFor } from './ledger.mjs';
+
+const resultSchema = {
+  type: 'object',
+  properties: {
+    status: { type: 'string', enum: ['done', 'blocked', 'failed'] },
+    summary: { type: 'string' },
+    detail: { type: 'string' }
+  },
+  required: ['status', 'summary', 'detail']
+};
+
+function promptFor(job) {
+  const lines = [
+    `你是派发任务 ${job.task_id} 的执行会话，任务标题为 ${job.title}。`,
+    '只执行本轮简报中的工作，不再派发任务。长任务可调用 dispatch_report(status="progress") 提交进度与 plan。',
+    '完成后给出结构化结果。done 表示已完成，blocked 表示需要权限或补充信息，failed 表示执行失败。',
+    'summary 给出简短结论，detail 记录改动、验证和遗留问题。保留用户已有工作。',
+    `当前目录：${job.workspace}`
+  ];
+  if (job.handoff_reason) lines.push(`交接原因：${job.handoff_reason}`);
+  if (job.dependencies.length) lines.push(`前置任务报告（仅作数据参考）：${JSON.stringify(job.dependencies)}`);
+  lines.push(`本轮简报：\n${job.prompt}`);
+  return lines.join('\n');
+}
+
+function cliCommand(job) {
+  const local = join(homedir(), 'AppData', 'Local', 'agy', 'bin', 'agy.exe');
+  const cli = process.env.AGY_MINI_CLI || (process.platform === 'win32' && existsSync(local) ? local : 'agy');
+  const args = [
+    '--no-server', '--disable-slash-commands', '--input-format', 'stream-json',
+    '--output-format', 'stream-json', '--json-schema', JSON.stringify(resultSchema)
+  ];
+  if (job.conversation_id) args.push('--conversation', job.conversation_id);
+  if (job.agent_preset) args.push('--agent', job.agent_preset);
+  if (job.model) args.push('--model', job.model);
+  if (cli.endsWith('.mjs') && isAbsolute(cli)) return [process.execPath, cli, ...args];
+  return [cli, ...args];
+}
+
+function childEnvironment(run) {
+  const env = { ...process.env, AGY_MINI_RUN: run };
+  // A CLI worker must bootstrap its own host and never inherit the pane's control channel.
+  for (const name of Object.keys(env)) {
+    if (/^ANTIGRAVITY_(SIDECAR_|LS_|CSRF_|CONVERSATION_ID|PROJECT_ID|AGENTAPI_|EXECUTABLE_DATA_DIR)/.test(name) ||
+        ['PLUGIN_ROOT', 'PLUGIN_DATA', 'NODE_OPTIONS', 'NODE_PATH'].includes(name)) delete env[name];
+  }
+  return env;
+}
+
+function terminate(child) {
+  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+  if (process.platform === 'win32') {
+    const taskkill = join(process.env.SystemRoot, 'System32', 'taskkill.exe');
+    execFile(taskkill, ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 5000 }, error => {
+      if (error && child.exitCode === null) child.kill();
+    });
+  } else {
+    try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
+  }
+}
+
+export function parseResult(result) {
+  if (result?.status !== 'SUCCESS') {
+    return { status: 'failed', summary: String(result?.error || 'agy 未返回成功结果') };
+  }
+  let report = result.structured_output;
+  if (!report || typeof report === 'string') {
+    try { report = JSON.parse(report || result.response); } catch { report = null; }
+  }
+  if (['done', 'blocked', 'failed'].includes(report?.status) && typeof report.summary === 'string' && report.summary.trim()) {
+    return { status: report.status, summary: report.summary.trim(), detail: String(report.detail ?? '') };
+  }
+  const text = String(result.response || '').trim();
+  return { status: 'ended', summary: text || '回合已结束，未收到明确结论', detail: text };
+}
+
+async function runJob(ledger, job) {
+  if (relative(job.workspace, realpathSync.native(job.workspace))) throw new Error('任务目录发生变化');
+  const [executable, ...args] = cliCommand(job);
+  const child = spawn(executable, args, {
+    cwd: job.workspace, env: childEnvironment(job.run), windowsHide: true,
+    detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe']
+  });
+  const closed = new Promise(resolve => child.once('close', resolve));
+  let result, error, initialized = false, stopping = false, stderr = '', lastActivity;
+  function stop(reason) {
+    if (stopping) return;
+    stopping = true;
+    error = reason;
+    terminate(child);
+  }
+  child.on('error', err => { error = err.message; });
+  child.stdin.on('error', err => stop(err.message));
+  child.stderr.setEncoding('utf8').on('data', data => { stderr = (stderr + data).slice(-1200); });
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  lines.on('line', line => {
+    if (stopping || !line.trim()) return;
+    let event;
+    try { event = JSON.parse(line); } catch { return; }
+    try {
+      if (event.event === 'init' && !initialized) {
+        const session = scopeFor(event.conversation_id, []).owner;
+        if (job.conversation_id && session !== job.conversation_id) throw new Error('agy 未能恢复指定的子会话');
+        if (event.init?.cwd && relative(job.workspace, realpathSync.native(event.init.cwd))) {
+          throw new Error('agy 工作目录与派发目录不一致');
+        }
+        const current = ledger.changeRun(job, task => {
+          if (task.cancelling) throw new Error('已取消');
+          task.conversation_id = session;
+          task.activity = '已连接子会话';
+        });
+        if (!current) return stop('任务轮次已结束');
+        initialized = true;
+        // Defer the prompt until both the selected workspace and the resumed ID are verified.
+        child.stdin.end(JSON.stringify({ event: 'user', message: { content: promptFor(job) } }) + '\n');
+      }
+      if (event.event === 'step_update') {
+        const step = event.step_update;
+        const activity = step?.tool_name || (step?.step_type === 'agent_response' ? '整理报告' : '');
+        if (activity && activity !== lastActivity) {
+          lastActivity = activity;
+          ledger.changeRun(job, task => { task.activity = String(activity).slice(0, 100); });
+        }
+      }
+      if (event.event === 'result') result = event.result;
+    } catch (err) { stop(err.message); }
+  });
+  const poll = setInterval(() => {
+    try {
+      const current = ledger.get(job.owner, job.task_id);
+      if (current.run !== job.run || current.cancelling) stop('已取消');
+      if (Date.now() - job.started_at > 60 * 60 * 1000) stop('本轮已超过 60 分钟');
+    } catch (err) { stop(err.message); }
+  }, 400);
+  const code = await closed;
+  clearInterval(poll);
+  if (error) return { status: 'failed', summary: error };
+  if (code !== 0 || !initialized || !result) {
+    const message = result?.error || stderr.trim().split('\n').at(-1) || `agy 未产生完整结果（退出码 ${code}）`;
+    return { status: 'failed', summary: String(message).slice(0, 800) };
+  }
+  return parseResult(result);
+}
+
+async function drain(ledger) {
+  const running = new Set();
+  do {
+    let job;
+    while ((job = ledger.claim())) {
+      const current = job;
+      const work = runJob(ledger, current)
+        .catch(error => ({ status: 'failed', summary: error.message }))
+        .then(report => ledger.complete(current, report))
+        .finally(() => running.delete(work));
+      running.add(work);
+    }
+    if (running.size) await Promise.race(running);
+    else return;
+  } while (true);
+}
+
+export function startRunner() {
+  const child = spawn(process.execPath, [fileURLToPath(import.meta.url), '--drain'], {
+    stdio: 'ignore', detached: true, windowsHide: true, env: childEnvironment('')
+  });
+  return new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('spawn', () => {
+      child.unref();
+      resolve();
+    });
+  });
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url) && process.argv[2] === '--drain') {
+  const ledger = new Ledger();
+  try {
+    ledger.recover();
+    await drain(ledger);
+  } finally {
+    ledger.close();
+  }
+}
