@@ -1,0 +1,5 @@
+/dist/
+/.scratch/
+/node_modules/
+*.sqlite*
+*.log

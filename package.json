@@ -1,0 +1,11 @@
+{
+  "name": "agy-mini-superagent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "validate": "agy plugin validate . --strict"
+  }
+}
