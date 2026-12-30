@@ -1,0 +1,419 @@
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+
+export const dataFile = join(process.env.AGY_MINI_HOME || join(homedir(), '.agy-mini-superagent'), 'dispatch.sqlite');
+export const version = '0.1.0';
+export const active = task => ['running', 'queued'].includes(task.status);
+const id = prefix => `${prefix}-${randomUUID().slice(0, 13)}`;
+const week = 7 * 24 * 3600 * 1000;
+const parse = row => JSON.parse(row.doc);
+
+export function requireText(value, field, limit = 12000) {
+  if (typeof value !== 'string' || !value.trim() || value.length > limit || value.includes('\0')) {
+    throw new Error(`${field} 需要 1–${limit} 个字符`);
+  }
+  return value.trim();
+}
+
+export function scopeFor(owner, paths, run = '') {
+  if (!/^[a-z0-9][a-z0-9_@./-]{0,512}$/i.test(owner || '') || owner.includes('..')) {
+    throw new Error('请在一个已打开的反重力会话中操作');
+  }
+  const roots = new Set();
+  for (let path of paths) {
+    try {
+      if (typeof path !== 'string') continue;
+      if (path.startsWith('file:')) path = fileURLToPath(path);
+      if (!isAbsolute(path) || (process.platform === 'win32' && path.startsWith('\\\\'))) continue;
+      const canonical = realpathSync.native(path);
+      if (statSync(canonical).isDirectory()) roots.add(canonical);
+    } catch {
+      // A project can also contain offline or remote folders.
+    }
+  }
+  return { owner, roots: [...roots], run };
+}
+
+function workspace(scope, value) {
+  const path = value ?? scope.roots[0];
+  if (!path || typeof path !== 'string') throw new Error('请先打开一个本地工作区');
+  if (!isAbsolute(path)) {
+    const matches = scope.roots.filter(root => basename(root) === path);
+    if (matches.length !== 1) throw new Error('请使用 dispatch_workspaces 中唯一的目录名称或绝对路径');
+    return matches[0];
+  }
+  const canonical = scopeFor(scope.owner, [path]).roots[0];
+  if (canonical && scope.roots.some(root => {
+    const sub = relative(root, canonical);
+    return !isAbsolute(sub) && sub !== '..' && !sub.startsWith(`..${sep}`);
+  })) return canonical;
+  throw new Error('任务目录必须位于当前会话的本地工作区内');
+}
+
+function array(value, name, limit = 16) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > limit) throw new Error(`${name} 必须是至多 ${limit} 项的数组`);
+  return value;
+}
+
+export function alive(pid) {
+  if (!Number.isSafeInteger(pid) || pid < 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code !== 'ESRCH';
+  }
+}
+
+export function publicTask(task, full = false) {
+  const { run, runner_pid, pendingReport, pendingMessages, prompt, reports, brief, ...card } = task;
+  card.report_count = reports.length;
+  card.followups = pendingMessages.length;
+  if (full) Object.assign(card, { brief, reports, pending_messages: pendingMessages });
+  return card;
+}
+
+export class Ledger {
+  constructor(file = dataFile, maxWorkers = Number(process.env.AGY_MINI_WORKERS || 6)) {
+    if (!Number.isInteger(maxWorkers) || maxWorkers < 1 || maxWorkers > 16) {
+      throw new Error('AGY_MINI_WORKERS 需为 1–16 的整数');
+    }
+    this.maxWorkers = maxWorkers;
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    this.db = new DatabaseSync(file);
+    this.db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;');
+    if (this.db.prepare('PRAGMA user_version').get().user_version > 1) {
+      this.db.close();
+      throw new Error('账本由新版本创建，请升级插件');
+    }
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS tasks (
+        id TEXT PRIMARY KEY, owner TEXT NOT NULL, doc TEXT NOT NULL CHECK(json_valid(doc)),
+        status TEXT AS (json_extract(doc,'$.status')) STORED,
+        batch TEXT AS (json_extract(doc,'$.batch_id')) STORED,
+        worker TEXT AS (json_extract(doc,'$.conversation_id')) STORED
+      );
+      CREATE INDEX IF NOT EXISTS parent ON tasks(owner);
+      CREATE INDEX IF NOT EXISTS queue ON tasks(status);
+      CREATE INDEX IF NOT EXISTS sessions ON tasks(worker);
+      CREATE TABLE IF NOT EXISTS contexts (
+        owner TEXT PRIMARY KEY, key TEXT UNIQUE, scope TEXT, updated INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS inbox (
+        id INTEGER PRIMARY KEY, owner TEXT, body TEXT, created INTEGER, claimed INTEGER DEFAULT 0
+      );
+      PRAGMA user_version=1;
+    `);
+  }
+
+  close() { this.db.close(); }
+
+  transaction(fn) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  register(scope) {
+    return this.db.prepare(`
+      INSERT INTO contexts VALUES (?,?,?,?)
+      ON CONFLICT(owner) DO UPDATE SET scope=excluded.scope, updated=excluded.updated
+      RETURNING key
+    `).get(scope.owner, randomUUID(), JSON.stringify(scope), Date.now()).key;
+  }
+
+  context(key) {
+    const row = this.db.prepare('SELECT scope FROM contexts WHERE key=?').get(key || '');
+    if (!row) throw new Error('缺少会话上下文。请使用 SessionStart 提供的 dispatch_context，或打开派发工作台。');
+    return JSON.parse(row.scope);
+  }
+
+  worker(scope) {
+    const worker = this.db.prepare("SELECT doc FROM tasks WHERE worker=? ORDER BY rowid DESC LIMIT 1").get(scope.owner);
+    if (scope.run) {
+      const current = this.db.prepare("SELECT doc FROM tasks WHERE status='running' AND json_extract(doc,'$.run')=?").get(scope.run);
+      if (!current) throw new Error('这轮派发已经结束');
+      const task = parse(current);
+      if (task.conversation_id && task.conversation_id !== scope.owner) throw new Error('子会话不匹配');
+      return task;
+    }
+    return worker ? parse(worker) : null;
+  }
+
+  get(owner, taskId) {
+    const row = this.db.prepare('SELECT doc FROM tasks WHERE owner=? AND id=?').get(owner, requireText(taskId, 'task_id', 80));
+    if (!row) throw new Error('本会话中没有该任务');
+    return parse(row);
+  }
+
+  save(task) {
+    task.updated_at = Date.now();
+    this.db.prepare(`INSERT INTO tasks(id,owner,doc) VALUES (?,?,?)
+      ON CONFLICT(id) DO UPDATE SET doc=excluded.doc`).run(task.task_id, task.owner, JSON.stringify(task));
+  }
+
+  list(scope, { archived = false, candidates = false, path, limit = 200 } = {}) {
+    const selected = path ? workspace(scope, path) : '';
+    const tasks = [];
+    for (const row of this.db.prepare('SELECT doc FROM tasks WHERE owner=? ORDER BY rowid DESC').iterate(scope.owner)) {
+      const task = parse(row);
+      if (selected && task.workspace !== selected) continue;
+      if (!archived && task.archived) continue;
+      if (candidates && (active(task) || !task.conversation_id || task.successor || task.status === 'cancelled')) continue;
+      tasks.push(publicTask(task));
+      if (tasks.length === limit) break;
+    }
+    const running = this.db.prepare("SELECT count(*) AS n FROM tasks WHERE status='running'").get().n;
+    return { version, max_workers: this.maxWorkers, running, total: tasks.length, tasks };
+  }
+
+  launch(scope, inputs, batch = false) {
+    if (!array(inputs, 'tasks').length) throw new Error('请提供 1–16 项任务');
+    return this.transaction(() => {
+      const batchId = batch ? id('b') : null;
+      const created = [];
+      for (const input of inputs) {
+        const title = requireText(input.title, 'title', 120);
+        const brief = requireText(input.brief, 'brief');
+        const source = input.handoff_from ? this.get(scope.owner, input.handoff_from) : null;
+        const directory = workspace(scope, input.workspace ?? source?.workspace);
+        const deps = new Set(array(input.depends_on, 'depends_on'));
+        for (const ref of deps) this.get(scope.owner, ref);
+        for (const index of array(input.depends_on_index, 'depends_on_index')) {
+          if (!Number.isInteger(index) || !created[index]) throw new Error('批内依赖只能引用前面的任务，序号从 0 开始');
+          deps.add(created[index].task_id);
+        }
+        if (deps.size > 16) throw new Error('前置任务过多');
+        const task = {
+          task_id: id('t'), owner: scope.owner, title, brief, workspace: directory,
+          batch_id: batchId, depends_on: [...deps], status: 'queued', attempt: 0,
+          created_at: Date.now(), archived: false, reports: [], pendingMessages: [], plan: [],
+          conversation_id: source?.conversation_id ?? null, summary: '', prompt: brief,
+          model: input.model ? requireText(input.model, 'model', 128) : source?.model,
+          agent_preset: input.agent_preset ? requireText(input.agent_preset, 'agent_preset', 100) : source?.agent_preset
+        };
+        if (source) {
+          if (active(source) || source.archived || source.status === 'cancelled' || !source.conversation_id ||
+              source.successor || source.workspace !== directory) {
+            throw new Error('交接需要同目录、已结算且尚未交接的可用子会话');
+          }
+          task.handoff_from = source.task_id;
+          task.handoff_reason = requireText(input.handoff_reason, 'handoff_reason', 500);
+          source.successor = task.task_id;
+          this.save(source);
+        }
+        this.save(task);
+        created.push(task);
+      }
+      return { batch_id: batchId, tasks: created.map(task => publicTask(task)) };
+    });
+  }
+
+  action(scope, taskId, action, message) {
+    return this.transaction(() => {
+      const task = this.get(scope.owner, taskId);
+      if (action === 'cancel') {
+        if (!active(task)) throw new Error('任务已经结束');
+        if (task.status === 'queued') {
+          this.finish(task, 'cancelled', '排队时已取消');
+          this.cancelDependents();
+        } else {
+          task.cancelling = true;
+          task.pendingMessages = [];
+          this.save(task);
+        }
+      } else if (action === 'archive' || action === 'restore') {
+        if (active(task)) throw new Error('请等待任务结束再归档');
+        task.archived = action === 'archive';
+        this.save(task);
+      } else if (action === 'message' || action === 'retry') {
+        if (task.archived || task.successor || task.cancelling || task.status === 'queued') {
+          throw new Error('任务已归档、已交接、正在取消或仍在排队');
+        }
+        if (workspace(scope, task.workspace) !== task.workspace) throw new Error('原工作目录发生变化');
+        if (action === 'retry' && active(task)) throw new Error('任务仍在执行');
+        if (action === 'message' && task.status === 'cancelled') throw new Error('已取消的任务请使用重试');
+        if (action === 'message') {
+          const next = requireText(message, 'message');
+          if (task.status === 'running') {
+            if (task.pendingMessages.length >= 8) throw new Error('待处理追问已满');
+            task.pendingMessages.push(next);
+          } else {
+            task.prompt = task.conversation_id ? next : `${task.brief}\n补充要求：${next}`;
+          }
+        }
+        if (!active(task)) {
+          if (task.depends_on.some(ref => this.get(scope.owner, ref).status !== 'done')) {
+            throw new Error('请先完成所有前置任务');
+          }
+          if (action === 'retry' && task.status === 'cancelled') task.conversation_id = null;
+          this.requeue(task);
+        }
+        this.save(task);
+      } else {
+        throw new Error('未知操作');
+      }
+      return publicTask(task);
+    });
+  }
+
+  requeue(task) {
+    task.status = 'queued';
+    task.summary = '';
+    task.plan = [];
+    task.cancelling = false;
+    delete task.finished_at;
+    delete task.started_at;
+    delete task.activity;
+  }
+
+  // Claiming the worker slot and validating dependencies share one write lock.
+  claim(pid = process.pid) {
+    return this.transaction(() => {
+      this.cancelDependents();
+      const busy = this.db.prepare("SELECT count(*) AS n FROM tasks WHERE status='running'").get().n;
+      if (busy >= this.maxWorkers) return null;
+      const queue = this.db.prepare("SELECT doc FROM tasks WHERE status='queued' ORDER BY rowid").all().map(parse);
+      for (const task of queue) {
+        const previous = task.depends_on.map(ref => this.get(task.owner, ref));
+        if (!previous.every(dep => dep.status === 'done')) continue;
+        task.status = 'running';
+        task.attempt++;
+        task.run = randomUUID();
+        task.runner_pid = pid;
+        task.started_at = Date.now();
+        this.save(task);
+        return { ...task, dependencies: previous.map(dep => ({ task_id: dep.task_id, summary: dep.summary })) };
+      }
+      return null;
+    });
+  }
+
+  cancelDependents() {
+    // Dependencies always point to older rows, so a single ordered pass also resolves chains.
+    const queue = this.db.prepare("SELECT doc FROM tasks WHERE status='queued' ORDER BY rowid").all().map(parse);
+    for (const task of queue) {
+      const failed = task.depends_on.map(ref => this.get(task.owner, ref)).find(dep => !active(dep) && dep.status !== 'done');
+      if (failed) this.finish(task, 'cancelled', `前置任务 ${failed.task_id} 未成功（${failed.status}）`);
+    }
+  }
+
+  changeRun(job, change) {
+    return this.transaction(() => {
+      const task = this.get(job.owner, job.task_id);
+      if (task.status !== 'running' || task.run !== job.run) return false;
+      change(task);
+      this.save(task);
+      return true;
+    });
+  }
+
+  report(scope, input) {
+    return this.transaction(() => {
+      const task = this.worker(scope);
+      if (!task || task.status !== 'running' || task.cancelling || (input.task_id && task.task_id !== input.task_id)) {
+        throw new Error('只有该轮任务的子会话能提交报告');
+      }
+      if (task.pendingReport) throw new Error('已收到终态报告');
+      if (!['progress', 'done', 'failed', 'blocked'].includes(input.status)) throw new Error('报告状态无效');
+      task.conversation_id = scope.owner;
+      if (input.plan) {
+        task.plan = array(input.plan, 'plan', 12).map(step => {
+          if (!['pending', 'doing', 'done'].includes(step.status)) throw new Error('步骤状态无效');
+          return { status: step.status, text: requireText(step.text, 'text', 120) };
+        });
+      }
+      const report = {
+        status: input.status, summary: requireText(input.summary, 'summary', 2000),
+        detail: input.detail ? requireText(input.detail, 'detail', 16000) : ''
+      };
+      task.summary = report.summary;
+      if (report.status === 'progress') this.record(task, report);
+      else task.pendingReport = report;
+      this.save(task);
+      return { accepted: true, task_id: task.task_id };
+    });
+  }
+
+  record(task, report) {
+    task.reports.push({ ...report, attempt: task.attempt, at: Date.now() });
+    task.reports = task.reports.slice(-60);
+  }
+
+  complete(job, result) {
+    return this.transaction(() => {
+      const task = this.get(job.owner, job.task_id);
+      if (task.status !== 'running' || task.run !== job.run) return false;
+      const final = task.cancelling ? { status: 'cancelled', summary: '已取消' } : task.pendingReport ?? result;
+      this.finish(task, final.status, final.summary, final.detail);
+      this.cancelDependents();
+      return true;
+    });
+  }
+
+  finish(task, status, summary, detail = '') {
+    task.status = status;
+    task.finished_at = Date.now();
+    task.summary = summary.slice(0, 2000);
+    this.record(task, { status, summary: task.summary, detail: detail.slice(0, 16000) });
+    delete task.pendingReport;
+    delete task.run;
+    delete task.runner_pid;
+    delete task.activity;
+    task.cancelling = false;
+    if (task.pendingMessages.length && task.conversation_id && !['cancelled', 'interrupted'].includes(status)) {
+      task.prompt = task.pendingMessages.shift();
+      this.requeue(task);
+    }
+    this.save(task);
+    if (active(task)) return;
+    const group = task.batch_id
+      ? this.db.prepare('SELECT doc FROM tasks WHERE owner=? AND batch=? ORDER BY rowid').all(task.owner, task.batch_id).map(parse)
+      : [task];
+    if (group.some(active)) return;
+    const receipt = group.map(item => ({
+      task_id: item.task_id, status: item.status, attempt: item.attempt, summary: item.summary.slice(0, group.length > 1 ? 260 : 1200)
+    }));
+    this.db.prepare('INSERT INTO inbox(owner,body,created) VALUES (?,?,?)').run(task.owner, JSON.stringify(receipt), Date.now());
+  }
+
+  recover() {
+    return this.transaction(() => {
+      const running = this.db.prepare("SELECT doc FROM tasks WHERE status='running'").all().map(parse);
+      for (const task of running) {
+        if (!alive(task.runner_pid)) this.finish(task, 'interrupted', '调度进程退出，请确认文件状态后重试');
+      }
+      this.cancelDependents();
+      const old = this.db.prepare(`SELECT doc FROM tasks WHERE status NOT IN ('running','queued')
+        AND json_extract(doc,'$.archived')=0 AND json_extract(doc,'$.updated_at')<?`).all(Date.now() - week);
+      for (const row of old) this.save({ ...parse(row), archived: true });
+      return !!this.db.prepare("SELECT 1 FROM tasks WHERE status='queued' LIMIT 1").get();
+    });
+  }
+
+  takeReceipt(owner) {
+    return this.transaction(() => {
+      const row = this.db.prepare(`SELECT * FROM inbox WHERE (owner=? OR ? IS NULL)
+        AND claimed<? ORDER BY id LIMIT 1`).get(owner ?? null, owner ?? null, Date.now() - 30000);
+      if (!row) return null;
+      this.db.prepare('UPDATE inbox SET claimed=? WHERE id=?').run(Date.now(), row.id);
+      return row;
+    });
+  }
+
+  acknowledge(receipt, delivered) {
+    if (delivered) this.db.prepare('DELETE FROM inbox WHERE id=?').run(receipt.id);
+    else this.db.prepare('UPDATE inbox SET claimed=0 WHERE id=?').run(receipt.id);
+  }
+}
