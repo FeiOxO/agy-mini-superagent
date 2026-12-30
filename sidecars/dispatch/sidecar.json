@@ -1,0 +1,19 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "display_name": "派发工作台",
+  "description": "查看当前主会话的后台任务、批次进度和执行报告。",
+  "has_web_ui": true,
+  "agent_permissions": { "allows_user_interactions": false },
+  "ui_config": {
+    "display_name": "派发工作台",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "派发工作台"
+      }
+    ]
+  }
+}

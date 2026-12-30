@@ -139,6 +139,11 @@ export class Ledger {
     return JSON.parse(row.scope);
   }
 
+  session(owner) {
+    const row = this.db.prepare('SELECT scope FROM contexts WHERE owner=?').get(owner);
+    return row ? JSON.parse(row.scope) : null;
+  }
+
   worker(scope) {
     const worker = this.db.prepare("SELECT doc FROM tasks WHERE worker=? ORDER BY rowid DESC LIMIT 1").get(scope.owner);
     if (scope.run) {
@@ -405,7 +410,7 @@ export class Ledger {
   takeReceipt(owner) {
     return this.transaction(() => {
       const row = this.db.prepare(`SELECT * FROM inbox WHERE (owner=? OR ? IS NULL)
-        AND claimed<? ORDER BY id LIMIT 1`).get(owner ?? null, owner ?? null, Date.now() - 30000);
+        AND claimed<? ORDER BY claimed,id LIMIT 1`).get(owner ?? null, owner ?? null, Date.now() - 30000);
       if (!row) return null;
       this.db.prepare('UPDATE inbox SET claimed=? WHERE id=?').run(Date.now(), row.id);
       return row;

@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>派发工作台</title>
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/board.css">
+  <script src="/board.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="mark" aria-hidden="true"><i></i><i></i><i></i></div>
+      <h1>派发工作台</h1>
+      <button id="new" class="primary" disabled>＋ 派发</button>
+    </header>
+    <div class="toolbar">
+      <select id="workspace" aria-label="筛选工作区"><option value="">全部工作区</option></select>
+      <button id="refresh" class="quiet">刷新</button>
+    </div>
+    <section class="overview" aria-label="任务统计">
+      <div class="numbers">
+        <div><span>全局并发</span><strong id="running">–</strong></div>
+        <div><span>排队</span><strong id="queued">–</strong></div>
+        <div><span>已完成</span><strong id="done">–</strong></div>
+        <div><span>待处理</span><strong id="issues">–</strong></div>
+      </div>
+      <div id="bar"></div>
+      <div id="stats"></div>
+    </section>
+    <nav aria-label="任务筛选">
+      <button data-tab="all" aria-pressed="true">全部</button>
+      <button data-tab="active">进行中</button>
+      <button data-tab="issues">待处理</button>
+      <button data-tab="archive">已归档</button>
+    </nav>
+    <p id="error" role="alert" hidden></p>
+    <div id="tasks"></div>
+    <footer id="updated" role="status">连接工作台…</footer>
+  </main>
+
+  <dialog id="create">
+    <form id="briefs">
+      <header><h2>派发任务</h2><button class="close" type="button" aria-label="关闭">×</button></header>
+      <label>工作目录<select id="target" required></select></label>
+      <div id="items"></div>
+      <button type="button" id="add" class="quiet">＋ 添加并行任务</button>
+      <div class="actions"><button class="primary" id="submit">确认派发</button></div>
+    </form>
+  </dialog>
+  <template id="item">
+    <fieldset>
+      <div class="row"><legend>任务</legend><button type="button" class="remove quiet">移除</button></div>
+      <input name="title" maxlength="120" required aria-label="任务标题" placeholder="任务标题">
+      <textarea name="brief" maxlength="12000" rows="4" required aria-label="任务简报" placeholder="目标、文件范围和验收方式"></textarea>
+      <label class="dep">前置任务<select name="depends"></select></label>
+    </fieldset>
+  </template>
+  <dialog id="detail">
+    <header><h2>任务详情</h2><button class="close" type="button" aria-label="关闭">×</button></header>
+    <div id="record"></div>
+    <form id="follow">
+      <textarea id="message" maxlength="12000" rows="3" required aria-label="追问内容" placeholder="补充要求，或让这个会话继续工作"></textarea>
+      <div class="actions"><button class="primary">发送追问</button></div>
+    </form>
+  </dialog>
+  <dialog id="confirm">
+    <h2>确认取消任务？</h2>
+    <p id="confirmTitle"></p>
+    <form method="dialog" class="actions">
+      <button value="no">返回</button><button value="yes" class="danger">取消任务</button>
+    </form>
+  </dialog>
+  <div id="notice" role="status" hidden></div>
+</body>
+</html>
