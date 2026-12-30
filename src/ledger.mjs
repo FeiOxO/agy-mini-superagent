@@ -10,6 +10,7 @@ export const version = '0.1.0';
 export const active = task => ['running', 'queued'].includes(task.status);
 const id = prefix => `${prefix}-${randomUUID().slice(0, 13)}`;
 const week = 7 * 24 * 3600 * 1000;
+const deliveryBackoff = [2000, 4000, 8000];
 const parse = row => JSON.parse(row.doc);
 
 function retryDelays(value = '15000,30000,60000') {
@@ -104,14 +105,20 @@ export class Ledger {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(file);
     this.db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;');
-    const schema = this.db.prepare('PRAGMA user_version').get().user_version;
-    if (schema === 1) return;
-    if (schema > 1) {
+    const schema = () => this.db.prepare('PRAGMA user_version').get().user_version;
+    if (schema() === 2) return;
+    try {
+      this.transaction(() => this.migrate(schema()));
+    } catch (error) {
       this.db.close();
-      throw new Error('账本由新版本创建，请升级插件');
+      throw error;
     }
-    this.db.exec(`
-      BEGIN IMMEDIATE;
+  }
+
+  migrate(schema) {
+    if (schema > 2) throw new Error('账本由新版本创建，请升级插件');
+    if (schema === 2) return;
+    if (schema === 0) this.db.exec(`
       CREATE TABLE IF NOT EXISTS tasks (
         id TEXT PRIMARY KEY, owner TEXT NOT NULL, doc TEXT NOT NULL CHECK(json_valid(doc)),
         status TEXT AS (json_extract(doc,'$.status')) STORED,
@@ -127,8 +134,16 @@ export class Ledger {
       CREATE TABLE IF NOT EXISTS inbox (
         id INTEGER PRIMARY KEY, owner TEXT, body TEXT, created INTEGER, claimed INTEGER DEFAULT 0
       );
-      PRAGMA user_version=1;
-      COMMIT;
+    `);
+    this.db.exec(`
+      ALTER TABLE inbox ADD COLUMN request_id TEXT;
+      ALTER TABLE inbox ADD COLUMN lease TEXT;
+      ALTER TABLE inbox ADD COLUMN failures INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE inbox ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0;
+      UPDATE inbox SET request_id=lower(hex(randomblob(16)));
+      CREATE UNIQUE INDEX request_id ON inbox(request_id);
+      CREATE TABLE routing (owner TEXT PRIMARY KEY, target TEXT NOT NULL);
+      PRAGMA user_version=2;
     `);
   }
 
@@ -190,7 +205,44 @@ export class Ledger {
   }
 
   sessionCount(owner) {
-    return this.db.prepare('SELECT count(*) AS n FROM tasks WHERE owner=?').get(owner).n;
+    return this.db.prepare(`SELECT count(*) AS n FROM tasks WHERE owner=?
+      AND (status IN ('queued','running') OR (json_extract(doc,'$.archived')=0
+      AND json_extract(doc,'$.updated_at')>=?))`).get(owner, Date.now() - 86400000).n;
+  }
+
+  target(owner) {
+    return this.db.prepare('SELECT target FROM routing WHERE owner=?').get(owner)?.target ?? '';
+  }
+
+  setTarget(scope, value) {
+    if (this.worker(scope)) throw new Error('子会话无法修改派发模式');
+    const target = value === 'auto' || value === '' ? value : workspace(scope, requireText(value, 'target'));
+    this.db.prepare(`INSERT INTO routing VALUES (?,?)
+      ON CONFLICT(owner) DO UPDATE SET target=excluded.target`).run(scope.owner, target);
+    return target;
+  }
+
+  routeHint(owner) {
+    const route = this.db.prepare('SELECT target FROM routing WHERE owner=?').get(owner);
+    if (!route) return '';
+    if (route.target) return '本主会话已开启必派发。除纯问答外，使用 dispatch_launch 或 dispatch_launch_many 将工作交给子会话，核对回报并汇总。';
+    this.db.prepare("DELETE FROM routing WHERE owner=? AND target=''").run(owner);
+    return '本主会话已关闭必派发。请按当前用户要求选择直接处理或派发。';
+  }
+
+  dispatchDirectory(scope, input, source) {
+    const explicit = input.workspace ?? input.cwd ?? source?.workspace;
+    if (explicit !== undefined) return workspace(scope, explicit);
+    const target = this.target(scope.owner);
+    if (target === 'auto') {
+      const description = `${input.title} ${input.brief.slice(0, 200)}`.toLowerCase();
+      const matches = scope.roots.filter(root => {
+        const name = basename(root).toLowerCase();
+        return name.length >= 2 && description.includes(name);
+      });
+      return workspace(scope, matches.length === 1 ? matches[0] : undefined);
+    }
+    return workspace(scope, target || undefined);
   }
 
   card(task, full = false) {
@@ -222,7 +274,7 @@ export class Ledger {
     const running = this.db.prepare("SELECT count(*) AS n FROM tasks WHERE status='running'").get().n;
     return {
       version, max_workers: this.maxWorkers, running, total: tasks.length, tasks,
-      session_tasks: this.sessionCount(scope.owner), max_tasks_per_session: this.maxTasks
+      session_tasks: this.sessionCount(scope.owner), max_tasks_per_session: this.maxTasks, target: this.target(scope.owner)
     };
   }
 
@@ -231,7 +283,7 @@ export class Ledger {
     return this.transaction(() => {
       const used = this.sessionCount(scope.owner);
       if (used + inputs.length > this.maxTasks) {
-        throw new Error(`本会话累计派发上限为 ${this.maxTasks} 项，已使用 ${used} 项。可续派已有任务或新建主会话`);
+        throw new Error(`本会话派发上限为 ${this.maxTasks} 项，已使用 ${used} 项。归档已结束任务可释放名额`);
       }
       const batchId = batch ? id('b') : null;
       const created = [];
@@ -239,7 +291,7 @@ export class Ledger {
         const title = requireText(input.title, 'title', 120);
         const brief = requireText(input.brief, 'brief');
         const source = input.handoff_from ? this.get(scope.owner, input.handoff_from) : null;
-        const directory = workspace(scope, input.workspace ?? input.cwd ?? source?.workspace);
+        const directory = this.dispatchDirectory(scope, input, source);
         const deps = new Set(array(input.depends_on, 'depends_on'));
         for (const ref of deps) this.get(scope.owner, ref);
         for (const index of array(input.depends_on_index, 'depends_on_index')) {
@@ -569,7 +621,8 @@ export class Ledger {
     const receipt = group.map(item => ({
       task_id: item.task_id, status: item.status, attempt: item.attempt, summary: item.summary.slice(0, group.length > 1 ? 260 : 1200)
     }));
-    this.db.prepare('INSERT INTO inbox(owner,body,created) VALUES (?,?,?)').run(task.owner, JSON.stringify(receipt), Date.now());
+    this.db.prepare('INSERT INTO inbox(owner,body,created,request_id) VALUES (?,?,?,?)')
+      .run(task.owner, JSON.stringify(receipt), Date.now(), randomUUID());
   }
 
   recover() {
@@ -596,16 +649,26 @@ export class Ledger {
 
   takeReceipt(owner) {
     return this.transaction(() => {
-      const row = this.db.prepare(`SELECT * FROM inbox WHERE (owner=? OR ? IS NULL)
-        AND claimed<? ORDER BY claimed,id LIMIT 1`).get(owner ?? null, owner ?? null, Date.now() - 30000);
+      const now = Date.now();
+      // An active parent can retrieve its own report even if proactive delivery is suspended.
+      const row = this.db.prepare(`SELECT * FROM inbox
+        WHERE (claimed=0 OR claimed<=?) AND (owner=? OR (? IS NULL AND failures<=? AND retry_at<=?))
+        ORDER BY created,id LIMIT 1`).get(now - 30000, owner ?? null, owner ?? null, deliveryBackoff.length, now);
       if (!row) return null;
-      this.db.prepare('UPDATE inbox SET claimed=? WHERE id=?').run(Date.now(), row.id);
-      return row;
+      const lease = randomUUID();
+      this.db.prepare('UPDATE inbox SET claimed=?,lease=? WHERE id=?').run(now, lease, row.id);
+      return { ...row, claimed: now, lease };
     });
   }
 
   acknowledge(receipt, delivered) {
-    if (delivered) this.db.prepare('DELETE FROM inbox WHERE id=?').run(receipt.id);
-    else this.db.prepare('UPDATE inbox SET claimed=0 WHERE id=?').run(receipt.id);
+    const sql = delivered ? 'DELETE FROM inbox' : 'UPDATE inbox SET claimed=0, lease=NULL';
+    return this.db.prepare(`${sql} WHERE request_id=? AND lease=?`).run(receipt.request_id, receipt.lease).changes === 1;
+  }
+
+  deferReceipt(receipt) {
+    const retryAt = Date.now() + (deliveryBackoff[receipt.failures] ?? 0);
+    return this.db.prepare(`UPDATE inbox SET claimed=0, lease=NULL, failures=failures+1, retry_at=?
+      WHERE request_id=? AND lease=?`).run(retryAt, receipt.request_id, receipt.lease).changes === 1;
   }
 }

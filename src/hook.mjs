@@ -24,7 +24,8 @@ function contextPatch(call) {
 function handle(payload) {
   const kind = payload.hookEventName;
   const patch = kind === 'PreToolUse' && contextPatch(payload.toolCall);
-  if (kind === 'PreToolUse' && !patch) return {};
+  const write = /^(write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|apply_patch)$/.test(payload.toolCall?.name);
+  if (kind === 'PreToolUse' && !patch && !write) return {};
   if ((kind === 'PreInvocation' || kind === 'Stop') && !existsSync(dataFile)) return {};
   if (payload.rootConversationId && payload.rootConversationId !== payload.conversationId && !patch) return {};
   const roots = payload.workspacePaths || payload.workspaceRoots || [];
@@ -33,6 +34,10 @@ function handle(payload) {
   const db = new Ledger();
   try {
     if (patch) return { overwrite: patch(db.register(scope)) };
+    if (kind === 'PreToolUse') {
+      if (!db.target(scope.owner) || db.worker(scope)) return {};
+      return { decision: 'block', reason: '此主会话已开启必派发，请使用 dispatch_launch 或 dispatch_launch_many 修改文件。' };
+    }
     if (kind === 'SessionStart') {
       const key = db.register(scope);
       return inject(`Mini Superagent 已加载。仅在需要派发时使用 dispatch_*。如果工具缺少上下文，传入本会话的 dispatch_context="${key}"。勿将此值放入任务简报或交给其他会话。`);
@@ -44,15 +49,16 @@ function handle(payload) {
       if (!messages.length) return {};
       return { injectSteps: messages.map(message => ({ userMessage: `[派发方纠偏] ${message}` })) };
     }
+    const route = db.routeHint(scope.owner);
     const receipt = db.takeReceipt(scope.owner);
     if (!receipt) {
       const progress = db.takeProgress(scope.owner);
-      if (!progress.length) return {};
-      return inject(`[派发工作台] ${progress.join('，')} 已更新进度，可调用 dispatch_inspect 查看。`);
+      if (!progress.length) return route ? inject(route) : {};
+      return inject(`${route}[派发工作台] ${progress.join('，')} 已更新进度，可调用 dispatch_inspect 查看。`);
     }
     const statuses = JSON.parse(receipt.body).map(task => `${task.task_id} ${task.status}`).join('，');
     db.acknowledge(receipt, true);
-    return inject(`[派发工作台] ${statuses}。请用 dispatch_inspect 读取报告，再按原任务要求处理。`);
+    return inject(`${route}[派发工作台 #${receipt.request_id}] ${statuses}。相同回执号只处理一次。请用 dispatch_inspect 读取报告，再按原任务要求处理。`);
   } finally { db.close(); }
 }
 

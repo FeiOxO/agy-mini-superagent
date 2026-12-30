@@ -53,10 +53,50 @@ test('回报发给原主会话及对应项目，成功后不会重复发送', t 
   assert.equal(sent[0][2].projectId, 'p1');
 });
 
-test('宿主忙碌时报告保留在收件箱，投递租期结束后可以重新获取', t => {
+test('宿主忙碌时按 2/4/8 秒重试，同一回执号，达到上限后只留给主会话获取', t => {
   const { db } = setup(t);
-  deliver({ getConversationMetadata: () => ({ error: 'busy' }) }, db);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const messages = [];
+  const app = {
+    getConversationMetadata: () => ({}),
+    sendMessage: (owner, message) => {
+      messages.push(message);
+      return { error: 'busy' };
+    }
+  };
+  deliver(app, db);
+  for (const ms of [2000, 4000, 8000]) {
+    t.mock.timers.tick(ms - 1);
+    assert.equal(db.takeReceipt(), null);
+    t.mock.timers.tick(1);
+    deliver(app, db);
+  }
+  assert.equal(messages.length, 4);
+  assert.equal(new Set(messages).size, 1);
+  t.mock.timers.tick(120000);
   assert.equal(db.takeReceipt(), null);
-  db.db.exec('UPDATE inbox SET claimed=0');
-  assert.ok(db.takeReceipt('parent'));
+  const receipt = db.takeReceipt('parent');
+  assert.ok(messages[0].includes(receipt.request_id));
+  assert.equal(db.acknowledge(receipt, true), true);
+  assert.equal(db.takeReceipt('parent'), null);
+});
+
+test('旧租约不能撤销新认领，回收行号后迟到确认不影响其他回执', t => {
+  const { db } = setup(t);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const first = db.takeReceipt();
+  t.mock.timers.tick(30001);
+  const next = db.takeReceipt();
+  assert.equal(first.request_id, next.request_id);
+  assert.notEqual(first.lease, next.lease);
+  assert.equal(db.acknowledge(first, true), false);
+  assert.equal(db.deferReceipt(first), false);
+  assert.equal(db.acknowledge(next, true), true);
+  db.launch(db.session('parent'), [{ title: '另一项', brief: '检查' }]);
+  db.complete(db.claim(), { status: 'done', summary: '已完成' });
+  const following = db.takeReceipt();
+  assert.equal(following.id, first.id);
+  assert.notEqual(following.request_id, first.request_id);
+  assert.equal(db.acknowledge(next, true), false);
+  assert.equal(db.acknowledge(following, true), true);
 });

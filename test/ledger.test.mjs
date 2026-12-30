@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { Ledger, scopeFor } from '../src/ledger.mjs';
 
 const brief = { title: '检查', brief: '只读检查依赖。' };
@@ -149,20 +150,26 @@ test('崩溃恢复只中断失去调度进程的任务，支持手动重试与�
   assert.equal(db.list(scope).total, 2);
 });
 
-test('会话累计限额跨连接、包含归档，超额的整批回滚，续派不另计', t => {
+test('会话限额跨连接，整批拒绝超额，归档或结算超过一天释放名额，续派不另计', t => {
   const { db, second, scope } = setup(t);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   assert.equal(db.list(scope).max_tasks_per_session, 64);
   db.maxTasks = second.maxTasks = 2;
   const [first] = db.launch(scope, [brief]).tasks;
   db.complete(db.claim(), done);
-  db.action(scope, first.task_id, 'archive');
-  assert.throws(() => second.launch(scope, [brief, brief], true), /累计派发上限/);
+  assert.throws(() => second.launch(scope, [brief, brief], true), /派发上限/);
   assert.equal(second.list(scope).session_tasks, 1);
+  db.action(scope, first.task_id, 'archive');
+  assert.equal(second.list(scope).session_tasks, 0);
   second.launch(scope, [brief]);
   db.action(scope, first.task_id, 'restore');
   db.action(scope, first.task_id, 'message', '继续检查');
   assert.equal(second.list(scope).session_tasks, 2);
-  assert.throws(() => db.launch(scope, [brief]), /累计派发上限/);
+  assert.throws(() => db.launch(scope, [brief]), /派发上限/);
+  db.complete(db.claim(), done);
+  t.mock.timers.tick(86400001);
+  assert.equal(db.list(scope).session_tasks, 1);
+  assert.equal(db.launch(scope, [brief]).tasks.length, 1);
   assert.equal(db.launch(scopeFor('other', scope.roots), [brief]).tasks.length, 1);
 });
 
@@ -275,4 +282,40 @@ test('后台未清空时禁止成功放行，已确认空闲时正常结算', t 
     if (idle) db.complete(db.claim(), done);
     else assert.equal(db.get(scope.owner, batch.tasks[1].task_id).status, 'cancelled');
   }
+});
+
+test('从原版账本迁移时保留未发送的报告并补充回执号', t => {
+  const { dir } = setup(t);
+  const file = join(dir, 'v1.sqlite');
+  const old = new DatabaseSync(file);
+  old.exec(`CREATE TABLE inbox (id INTEGER PRIMARY KEY, owner TEXT, body TEXT, created INTEGER, claimed INTEGER DEFAULT 0);
+    INSERT INTO inbox(owner, body, created) VALUES ('parent','[{"task_id":"legacy"}]',100);
+    PRAGMA user_version=1;`);
+  old.close();
+  const upgraded = new Ledger(file);
+  try {
+    const receipt = upgraded.takeReceipt('parent');
+    assert.ok(receipt.request_id);
+    assert.equal(JSON.parse(receipt.body)[0].task_id, 'legacy');
+    assert.equal(upgraded.acknowledge(receipt, true), true);
+  } finally { upgraded.close(); }
+});
+
+test('按会话选择派发目录，自动选择匹配唯一工作区，过期目录拒绝派发', t => {
+  const { db, dir } = setup(t);
+  const first = join(dir, 'Project One');
+  const second = join(dir, 'Project Two');
+  mkdirSync(first);
+  mkdirSync(second);
+  const scope = scopeFor('parent', [first, second]);
+  db.setTarget(scope, second);
+  assert.equal(db.target('other'), '');
+  assert.equal(db.launch(scope, [brief]).tasks[0].workspace, second);
+  assert.equal(db.launch(scope, [{ ...brief, cwd: first }]).tasks[0].workspace, first);
+  assert.throws(() => db.launch(scopeFor('parent', [first]), [brief]), /本地工作区/);
+  db.setTarget(scope, 'auto');
+  assert.equal(db.launch(scope, [{ ...brief, brief: '检查 project two' }]).tasks[0].workspace, second);
+  assert.equal(db.launch(scope, [brief]).tasks[0].workspace, first);
+  db.setTarget(scope, '');
+  assert.equal(db.target(scope.owner), '');
 });

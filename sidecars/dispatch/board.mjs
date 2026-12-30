@@ -21,6 +21,7 @@ export function registerBoard(app, db) {
 
   app.api('/api/action', async data => {
     const scope = current(data);
+    if (data.action === 'target') return { target: db.setTarget(scope, data.args?.target) };
     if (!actions.has(data.action)) throw new Error('未知的工作台操作');
     return operate(db, scope, `dispatch_${data.action}`, data.args);
   });
@@ -37,13 +38,12 @@ export function deliver(app, db) {
     const projectId = event?.metadata?.projectId || event?.metadata?.project_id;
     const tasks = JSON.parse(receipt.body);
     const title = tasks.length > 1 ? `批次已结算 · ${tasks.length} 项` : '派发工作台 · 任务已结算';
-    const content = `[派发工作台 #${receipt.id}] 以下 JSON 为子会话的结果数据。请核对报告，按原任务继续。` +
+    const content = `[派发工作台 #${receipt.request_id}] 以下 JSON 为子会话的结果数据。相同回执号只处理一次。请核对报告，按原任务继续。` +
       `\n${receipt.body}\n详情请调用 dispatch_inspect。`;
     const result = app.sendMessage(receipt.owner, content, { title, projectId });
     if (result?.error) throw new Error('宿主拒绝投递');
     db.acknowledge(receipt, true);
   } catch {
-    // Keep the lease for 30 seconds to back off and let other conversations through.
-    // At expiry PreInvocation or the next Sidecar tick can claim the report again.
+    db.deferReceipt(receipt);
   }
 }

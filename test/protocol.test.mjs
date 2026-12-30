@@ -9,6 +9,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parseResult } from '../src/worker.mjs';
+import { Ledger } from '../src/ledger.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
@@ -200,4 +201,24 @@ test('运行中纠偏仅注入目标子会话一次，Stop 检测后台活动并
   await call('cancel', { task_id, reason: '用户撤回' });
   const final = await call('wait', { task_ids: [task_id], timeout_ms: 5000 });
   assert.equal(final.tasks[0].cancel_reason, '用户撤回');
+});
+
+test('必派发模式只约束目标主会话，关闭后恢复直接编辑', async t => {
+  const { dir, hook, call } = harness(t);
+  const db = new Ledger(join(dir, 'dispatch.sqlite'));
+  try {
+    const scope = db.session('parent-A');
+    const write = { toolCall: { name: 'edit_file' } };
+    assert.deepEqual(hook('PreToolUse', write), {});
+    db.setTarget(scope, 'auto');
+    assert.equal((await call('workspaces')).target, 'auto');
+    assert.equal(hook('PreToolUse', write).decision, 'block');
+    assert.deepEqual(hook('PreToolUse', { ...write, conversationId: 'other' }), {});
+    assert.deepEqual(hook('PreToolUse', { toolCall: { name: 'view_file' } }), {});
+    assert.match(hook('PreInvocation').injectSteps[0].systemMessage.systemMessage, /已开启必派发/);
+    db.setTarget(scope, '');
+    assert.deepEqual(hook('PreToolUse', write), {});
+    assert.match(hook('PreInvocation').injectSteps[0].systemMessage.systemMessage, /已关闭必派发/);
+    assert.deepEqual(hook('PreInvocation'), {});
+  } finally { db.close(); }
 });

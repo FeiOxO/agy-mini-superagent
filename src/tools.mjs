@@ -51,7 +51,7 @@ export const tools = [
 
 export async function operate(db, scope, name, args = {}, signal) {
   if (name === 'dispatch_workspaces') {
-    return { workspaces: scope.roots.map(path => ({ path, title: basename(path) })) };
+    return { target: db.target(scope.owner), workspaces: scope.roots.map(path => ({ path, title: basename(path) })) };
   }
   if (name === 'dispatch_report') return db.report(scope, args);
   if (db.worker(scope)) throw new Error('执行会话只能查看工作区和提交报告');
