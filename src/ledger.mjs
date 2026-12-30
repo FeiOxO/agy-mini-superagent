@@ -151,7 +151,7 @@ export class Ledger {
       ALTER TABLE inbox ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0;
       UPDATE inbox SET request_id=lower(hex(randomblob(16)));
       CREATE UNIQUE INDEX request_id ON inbox(request_id);
-      CREATE TABLE routing (owner TEXT PRIMARY KEY, target TEXT NOT NULL);
+      CREATE TABLE routing (owner TEXT PRIMARY KEY, target TEXT NOT NULL, pending INTEGER NOT NULL DEFAULT 1);
       PRAGMA user_version=2;
     `);
   }
@@ -226,16 +226,16 @@ export class Ledger {
   setTarget(scope, value) {
     if (this.worker(scope)) throw new Error('子会话无法修改派发模式');
     const target = value === 'auto' || value === '' ? value : workspace(scope, requireText(value, 'target'));
-    this.db.prepare(`INSERT INTO routing VALUES (?,?)
-      ON CONFLICT(owner) DO UPDATE SET target=excluded.target`).run(scope.owner, target);
+    this.db.prepare(`INSERT INTO routing(owner,target) VALUES (?,?)
+      ON CONFLICT(owner) DO UPDATE SET target=excluded.target, pending=1 WHERE target<>excluded.target`)
+      .run(scope.owner, target);
     return target;
   }
 
   routeHint(owner) {
-    const route = this.db.prepare('SELECT target FROM routing WHERE owner=?').get(owner);
+    const route = this.db.prepare('UPDATE routing SET pending=0 WHERE owner=? AND pending=1 RETURNING target').get(owner);
     if (!route) return '';
     if (route.target) return '本主会话已开启必派发。除纯问答外，使用 dispatch_launch 或 dispatch_launch_many 将工作交给子会话，核对回报并汇总。';
-    this.db.prepare("DELETE FROM routing WHERE owner=? AND target=''").run(owner);
     return '本主会话已关闭必派发。请按当前用户要求选择直接处理或派发。';
   }
 
@@ -325,8 +325,8 @@ export class Ledger {
           task.handoff_from = source.task_id;
           task.handoff_reason = requireText(input.handoff_reason, 'handoff_reason', 500);
           task.prepared_at = source.prepared_at;
-          source.successor = task.task_id;
-          this.save(source);
+          this.db.prepare("UPDATE tasks SET doc=json_set(doc,'$.successor',?) WHERE id=?")
+            .run(task.task_id, source.task_id);
         }
         this.save(task);
         created.push(task);
@@ -514,7 +514,7 @@ export class Ledger {
   report(scope, input) {
     return this.transaction(() => {
       const task = this.worker(scope);
-      if (!task || task.status !== 'running' || task.cancelling || (input.task_id && task.task_id !== input.task_id)) {
+      if (!task || task.status !== 'running' || task.cancelling || task.retry_at || (input.task_id && task.task_id !== input.task_id)) {
         throw new Error('只有该轮任务的子会话能提交报告');
       }
       if (task.pendingReport) throw new Error('已收到终态报告');
@@ -534,8 +534,7 @@ export class Ledger {
       if (report.status === 'progress') {
         this.record(task, report);
         task.pendingProgress = true;
-      }
-      else task.pendingReport = report;
+      } else task.pendingReport = report;
       this.save(task);
       return { accepted: true, task_id: task.task_id };
     });

@@ -36,7 +36,7 @@ function handle(payload) {
     if (patch) return { overwrite: patch(db.register(scope)) };
     if (kind === 'PreToolUse') {
       if (!db.target(scope.owner) || db.worker(scope)) return {};
-      return { decision: 'block', reason: '此主会话已开启必派发，请使用 dispatch_launch 或 dispatch_launch_many 修改文件。' };
+      return { decision: 'deny', reason: '此主会话已开启必派发，请使用 dispatch_launch 或 dispatch_launch_many 修改文件。' };
     }
     if (kind === 'SessionStart') {
       const key = db.register(scope);

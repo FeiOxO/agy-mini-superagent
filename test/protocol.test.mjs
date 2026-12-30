@@ -212,10 +212,11 @@ test('必派发模式只约束目标主会话，关闭后恢复直接编辑', as
     assert.deepEqual(hook('PreToolUse', write), {});
     db.setTarget(scope, 'auto');
     assert.equal((await call('workspaces')).target, 'auto');
-    assert.equal(hook('PreToolUse', write).decision, 'block');
+    assert.equal(hook('PreToolUse', write).decision, 'deny');
     assert.deepEqual(hook('PreToolUse', { ...write, conversationId: 'other' }), {});
     assert.deepEqual(hook('PreToolUse', { toolCall: { name: 'view_file' } }), {});
     assert.match(hook('PreInvocation').injectSteps[0].systemMessage.systemMessage, /已开启必派发/);
+    assert.deepEqual(hook('PreInvocation'), {});
     db.setTarget(scope, '');
     assert.deepEqual(hook('PreToolUse', write), {});
     assert.match(hook('PreInvocation').injectSteps[0].systemMessage.systemMessage, /已关闭必派发/);
