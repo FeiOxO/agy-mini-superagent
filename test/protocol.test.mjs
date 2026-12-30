@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -221,4 +221,46 @@ test('必派发模式只约束目标主会话，关闭后恢复直接编辑', as
     assert.match(hook('PreInvocation').injectSteps[0].systemMessage.systemMessage, /已关闭必派发/);
     assert.deepEqual(hook('PreInvocation'), {});
   } finally { db.close(); }
+});
+
+test('每任务独立目录仅准备一次，续跑和交接复用原目录', { timeout: 18000 }, async t => {
+  const prepare = `const fs = require('node:fs');
+    fs.mkdirSync(process.argv[1]);
+    fs.writeFileSync(process.argv[1] + '/origin', process.env.AGY_DISPATCH_TASK);`;
+  const { call, dir } = harness(t, {
+    AGY_MINI_TASK_ROOT: '.agy-tasks',
+    AGY_MINI_PREPARE: JSON.stringify([process.execPath, '-e', prepare, '{dir}']),
+    AGY_MINI_RETRY_MS: '50'
+  });
+  const { tasks } = await call('launch_many', { tasks: [
+    { title: '任务 A', brief: 'RETRY_FIXTURE' },
+    { title: '任务 B', brief: '检查' }
+  ] });
+  const batch = await call('wait', { task_ids: tasks.map(task => task.task_id), timeout_ms: 9000 });
+  for (const task of batch.tasks) {
+    assert.equal(task.status, 'done', task.summary);
+    assert.equal(task.task_dir, join(dir, '.agy-tasks', task.task_id));
+    assert.equal(readFileSync(join(task.task_dir, 'origin'), 'utf8'), task.task_id);
+    assert.ok(task.prepared_at);
+  }
+  const next = await call('launch', {
+    title: '接续', brief: '复核', handoff_from: tasks[0].task_id, handoff_reason: '复用检查结果'
+  });
+  assert.equal(next.task_dir, tasks[0].task_dir);
+  const result = await call('wait', { task_ids: [next.task_id], timeout_ms: 5000 });
+  assert.equal(result.tasks[0].status, 'done');
+  assert.equal(result.tasks[0].conversation_id, batch.tasks[0].conversation_id);
+});
+
+test('准备命令失败即结算，不把网络字样误判为可自动重放的模型故障', async t => {
+  const { call } = harness(t, {
+    AGY_MINI_TASK_ROOT: '.work',
+    AGY_MINI_PREPARE: JSON.stringify([process.execPath, '-e', 'console.error("HTTP 500"); process.exit(1)'])
+  });
+  const { task_id } = await call('launch', { title: '准备失败', brief: '只读' });
+  const { tasks } = await call('wait', { task_ids: [task_id], timeout_ms: 6000 });
+  assert.equal(tasks[0].status, 'failed');
+  assert.match(tasks[0].summary, /准备失败.*HTTP 500/);
+  assert.equal(tasks[0].conversation_id, null);
+  assert.equal(tasks[0].retry_health, undefined);
 });

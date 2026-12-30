@@ -22,6 +22,15 @@ function retryDelays(value = '15000,30000,60000') {
   return delays;
 }
 
+function taskDirectory(base, taskId) {
+  const root = process.env.AGY_MINI_TASK_ROOT;
+  if (!root) return;
+  if (!/^[A-Za-z0-9_.-]{1,80}$/.test(root) || root.endsWith('.') || ['.git', '.hg', '.svn'].includes(root.toLowerCase())) {
+    throw new Error('AGY_MINI_TASK_ROOT 必须是工作区下的单层目录名，例如 .agy-tasks');
+  }
+  return join(base, root, taskId);
+}
+
 export function requireText(value, field, limit = 12000) {
   if (typeof value !== 'string' || !value.trim() || value.length > limit || value.includes('\0')) {
     throw new Error(`${field} 需要 1–${limit} 个字符`);
@@ -305,8 +314,9 @@ export class Ledger {
           created_at: Date.now(), archived: false, reports: [], pendingMessages: [], plan: [],
           conversation_id: source?.conversation_id ?? null, summary: '', prompt: brief,
           model: input.model ? requireText(input.model, 'model', 128) : source?.model,
-          agent_preset: input.agent_preset ? requireText(input.agent_preset, 'agent_preset', 100) : source?.agent_preset
+          agent_preset: input.agent_preset ? requireText(input.agent_preset, 'agent_preset', 100) : source?.agent_preset ?? process.env.AGY_MINI_WORKER_AGENT
         };
+        task.task_dir = source ? source.task_dir : taskDirectory(directory, task.task_id);
         if (source) {
           if (active(source) || source.archived || source.status === 'cancelled' || !source.conversation_id ||
               source.successor || source.workspace !== directory) {
@@ -314,6 +324,7 @@ export class Ledger {
           }
           task.handoff_from = source.task_id;
           task.handoff_reason = requireText(input.handoff_reason, 'handoff_reason', 500);
+          task.prepared_at = source.prepared_at;
           source.successor = task.task_id;
           this.save(source);
         }

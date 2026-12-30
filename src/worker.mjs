@@ -1,7 +1,7 @@
 import { spawn, execFile } from 'node:child_process';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, relative } from 'node:path';
+import { dirname, isAbsolute, join, relative } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -56,6 +56,7 @@ function childEnvironment(run) {
     if (/^ANTIGRAVITY_(SIDECAR_|LS_|CSRF_|CONVERSATION_ID|PROJECT_ID|AGENTAPI_|EXECUTABLE_DATA_DIR)/.test(name) ||
         ['PLUGIN_ROOT', 'PLUGIN_DATA', 'NODE_OPTIONS', 'NODE_PATH'].includes(name)) delete env[name];
   }
+  if (run) delete env.AGY_MINI_PREPARE;
   return env;
 }
 
@@ -103,11 +104,71 @@ export function parseResult(result) {
   return { status: 'ended', summary: text || '回合已结束，未收到明确结论', detail: text };
 }
 
+function checkDirectory(directory) {
+  if (relative(directory, realpathSync.native(directory)) || !statSync(directory).isDirectory()) {
+    throw new Error('任务目录发生变化');
+  }
+}
+
+async function prepareCommand(ledger, job) {
+  const command = JSON.parse(process.env.AGY_MINI_PREPARE);
+  if (!Array.isArray(command) || !command[0] || !command.every(arg => typeof arg === 'string')) {
+    throw new Error('AGY_MINI_PREPARE 需要命令和参数组成的 JSON 数组');
+  }
+  const [executable, ...args] = command;
+  const env = childEnvironment(job.run);
+  env.AGY_DISPATCH_DIR = job.task_dir;
+  env.AGY_DISPATCH_TASK = job.task_id;
+  env.AGY_DISPATCH_CWD = job.workspace;
+  const child = spawn(executable, args.map(arg => arg.replaceAll('{dir}', () => job.task_dir)), {
+    cwd: dirname(job.task_dir), env, windowsHide: true, detached: process.platform !== 'win32',
+    stdio: ['ignore', 'ignore', 'pipe']
+  });
+  let reason = '';
+  let stderr = '';
+  child.stderr.setEncoding('utf8').on('data', data => { stderr = (stderr + data).slice(-1200); });
+  child.on('error', error => { reason = error.message; });
+  const poll = setInterval(() => {
+    if (reason) return;
+    try {
+      const current = ledger.get(job.owner, job.task_id);
+      if (current.run !== job.run || current.cancelling) reason = '已取消';
+      if (Date.now() - job.started_at >= 600000) reason = '任务目录准备超时';
+    } catch (error) { reason = error.message; }
+    if (reason) terminate(child);
+  }, 400);
+  const code = await new Promise(resolve => child.once('close', resolve));
+  clearInterval(poll);
+  if (reason || code !== 0) throw new Error(`任务目录准备失败，${reason || stderr.trim() || `退出码 ${code}`}`);
+}
+
+async function prepareDirectory(ledger, job) {
+  checkDirectory(job.workspace);
+  if (!job.task_dir) return job.workspace;
+  const root = dirname(job.task_dir);
+  if (dirname(root) !== job.workspace) throw new Error('任务目录越界');
+  if (!job.prepared_at) {
+    if (!existsSync(root)) mkdirSync(root, { recursive: true });
+    checkDirectory(root);
+    if (existsSync(job.task_dir)) throw new Error('任务目录已存在但上次准备未确认完成，请检查目录并重新派发');
+    if (process.env.AGY_MINI_PREPARE) {
+      ledger.changeRun(job, task => { task.activity = '正在准备任务目录'; });
+      await prepareCommand(ledger, job);
+    } else mkdirSync(job.task_dir);
+    checkDirectory(job.task_dir);
+    ledger.changeRun(job, task => { task.prepared_at = Date.now(); });
+  }
+  checkDirectory(job.task_dir);
+  return job.task_dir;
+}
+
 async function runJob(ledger, job) {
-  if (relative(job.workspace, realpathSync.native(job.workspace))) throw new Error('任务目录发生变化');
+  const cwd = await prepareDirectory(ledger, job);
+  const current = ledger.get(job.owner, job.task_id);
+  if (current.run !== job.run || current.cancelling) return { status: 'cancelled', summary: '已取消' };
   const [executable, ...args] = cliCommand(job);
   const child = spawn(executable, args, {
-    cwd: job.workspace, env: childEnvironment(job.run), windowsHide: true,
+    cwd, env: childEnvironment(job.run), windowsHide: true,
     detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe']
   });
   const closed = new Promise(resolve => child.once('close', resolve));
@@ -130,7 +191,7 @@ async function runJob(ledger, job) {
       if (event.event === 'init' && !initialized) {
         const session = scopeFor(event.conversation_id, []).owner;
         if (job.conversation_id && session !== job.conversation_id) throw new Error('agy 未能恢复指定的子会话');
-        if (event.init?.cwd && relative(job.workspace, realpathSync.native(event.init.cwd))) {
+        if (event.init?.cwd && relative(cwd, realpathSync.native(event.init.cwd))) {
           throw new Error('agy 工作目录与派发目录不一致');
         }
         const current = ledger.changeRun(job, task => {
@@ -141,7 +202,7 @@ async function runJob(ledger, job) {
         if (!current) return stop('任务轮次已结束');
         initialized = true;
         // Defer the prompt until both the selected workspace and the resumed ID are verified.
-        child.stdin.end(JSON.stringify({ event: 'user', message: { content: promptFor(job) } }) + '\n');
+        child.stdin.end(JSON.stringify({ event: 'user', message: { content: promptFor({ ...job, workspace: cwd }) } }) + '\n');
       }
       if (event.event === 'step_update') {
         const step = event.step_update;
