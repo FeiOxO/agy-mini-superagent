@@ -80,10 +80,13 @@ export function alive(pid) {
 }
 
 export function publicTask(task, full = false) {
-  const { run, runner_pid, pendingReport, pendingMessages, prompt, reports, brief, batchReported, ...card } = task;
+  const {
+    run, runner_pid, pendingReport, pendingMessages, pendingSteers = [], prompt, reports, brief,
+    batchReported, pendingProgress, lastProgressAt, ...card
+  } = task;
   card.report_count = reports.length;
-  card.followups = pendingMessages.length;
-  if (full) Object.assign(card, { brief, reports, pending_messages: pendingMessages });
+  card.followups = pendingMessages.length + pendingSteers.length;
+  if (full) Object.assign(card, { brief, reports, pending_messages: pendingMessages, pending_steers: pendingSteers });
   return card;
 }
 
@@ -269,17 +272,19 @@ export class Ledger {
     });
   }
 
-  action(scope, taskId, action, message) {
+  action(scope, taskId, action, message, mode = 'queue') {
     return this.transaction(() => {
       const task = this.get(scope.owner, taskId);
       if (action === 'cancel') {
         if (!active(task)) throw new Error('任务已经结束');
+        task.cancel_reason = message ? requireText(message, 'reason', 500) : '已取消';
+        task.pendingMessages = [];
+        delete task.pendingSteers;
         if (task.status === 'queued') {
-          this.finish(task, 'cancelled', '排队时已取消');
+          this.finish(task, 'cancelled', message ? task.cancel_reason : '排队时已取消');
           this.cancelDependents();
         } else {
           task.cancelling = true;
-          task.pendingMessages = [];
           this.save(task);
         }
       } else if (action === 'archive' || action === 'restore') {
@@ -295,9 +300,12 @@ export class Ledger {
         if (action === 'message' && task.status === 'cancelled') throw new Error('已取消的任务请使用重试');
         if (action === 'message') {
           const next = requireText(message, 'message');
+          if (!['queue', 'steer'].includes(mode)) throw new Error('mode 必须是 queue 或 steer');
           if (task.status === 'running') {
-            if (task.pendingMessages.length >= 8) throw new Error('待处理追问已满');
-            task.pendingMessages.push(next);
+            task.pendingSteers ??= [];
+            if (task.pendingMessages.length + task.pendingSteers.length >= 8) throw new Error('待处理追问已满');
+            if (mode === 'steer') task.pendingSteers.push(next);
+            else task.pendingMessages.push(next);
           } else {
             task.prompt = task.conversation_id ? next : `${task.brief}\n补充要求：${next}`;
           }
@@ -332,6 +340,9 @@ export class Ledger {
     delete task.retry_health;
     delete task.cancel_reason;
     delete task.error_code;
+    delete task.background;
+    delete task.last_steer_at;
+    delete task.lastProgressAt;
   }
 
   // Claiming the worker slot and validating dependencies share one write lock.
@@ -378,6 +389,65 @@ export class Ledger {
     });
   }
 
+  takeSteers(scope) {
+    return this.transaction(() => {
+      const task = this.worker(scope);
+      if (!task?.pendingSteers?.length || task.status !== 'running' || task.cancelling ||
+          task.pendingReport || task.retry_at || task.conversation_id !== scope.owner) return [];
+      const messages = task.pendingSteers.splice(0);
+      task.last_steer_at = Date.now();
+      this.save(task);
+      return messages;
+    });
+  }
+
+  workerStop(scope, event) {
+    if (typeof event.fullyIdle !== 'boolean') return {};
+    return this.transaction(() => {
+      const task = this.worker(scope);
+      if (task?.status !== 'running' || task.cancelling || task.retry_at || task.conversation_id !== scope.owner) return {};
+      if (event.fullyIdle) {
+        if (task.background) {
+          delete task.background;
+          task.activity = '后台已收尾';
+          this.save(task);
+        }
+        return {};
+      }
+      const allowContinuation = !task.background && !event.continuationActive && !(event.executionNum > 0) &&
+        !event.error && ['NO_TOOL_CALL', 'TERMINAL_STEP_TYPE'].includes(event.terminationReason);
+      task.background ??= { since: Date.now() };
+      task.activity = '等待后台任务收尾';
+      if (task.pendingReport?.status === 'done') {
+        this.record(task, { ...task.pendingReport, status: 'progress' });
+        delete task.pendingReport;
+      }
+      this.save(task);
+      if (!allowContinuation) return {};
+      return {
+        decision: 'continue',
+        reason: '宿主仍有后台命令或子任务。请等待并核实它们的最终结果后再提交结论，无法确认时报告 blocked。'
+      };
+    });
+  }
+
+  takeProgress(owner) {
+    return this.transaction(() => {
+      const rows = this.db.prepare("SELECT doc FROM tasks WHERE owner=? AND status='running'").all(owner);
+      const messages = [];
+      for (const row of rows) {
+        const task = parse(row);
+        if (!task.pendingProgress || task.pendingReport || task.cancelling ||
+            (task.lastProgressAt !== undefined && Date.now() - task.lastProgressAt < 60000)) continue;
+        messages.push(task.task_id);
+        delete task.pendingProgress;
+        task.lastProgressAt = Date.now();
+        this.save(task);
+      }
+      return messages;
+    });
+  }
+
   report(scope, input) {
     return this.transaction(() => {
       const task = this.worker(scope);
@@ -398,7 +468,10 @@ export class Ledger {
         detail: input.detail ? requireText(input.detail, 'detail', 16000) : ''
       };
       task.summary = report.summary;
-      if (report.status === 'progress') this.record(task, report);
+      if (report.status === 'progress') {
+        this.record(task, report);
+        task.pendingProgress = true;
+      }
       else task.pendingReport = report;
       this.save(task);
       return { accepted: true, task_id: task.task_id };
@@ -416,7 +489,7 @@ export class Ledger {
       const task = this.get(job.owner, job.task_id);
       const attempts = task.retry_health?.attempts ?? 0;
       const delay = this.retryDelays[attempts];
-      if (!delay || task.status !== 'running' || task.run !== job.run || task.cancelling || task.pendingReport) return null;
+      if (!delay || task.status !== 'running' || task.run !== job.run || task.cancelling || task.pendingReport || task.background) return null;
       const now = Date.now();
       task.retry_at = now + delay;
       task.retry_health = {
@@ -451,6 +524,9 @@ export class Ledger {
       if (task.status !== 'running' || task.run !== job.run) return false;
       let final = result;
       if (task.pendingReport && ['ended', 'done'].includes(result.status)) final = task.pendingReport;
+      if (task.background && ['done', 'ended'].includes(final.status)) {
+        final = { status: 'blocked', summary: '进程已退出，宿主仍有后台工作待核实', detail: final.summary };
+      }
       if (task.cancelling) final = { status: 'cancelled', summary: task.cancel_reason || '已取消' };
       this.finish(task, final.status, final.summary, final.detail);
       this.cancelDependents();
@@ -469,7 +545,12 @@ export class Ledger {
     delete task.runner_pid;
     delete task.activity;
     delete task.retry_at;
+    delete task.pendingProgress;
     task.cancelling = false;
+    if (task.pendingSteers?.length) {
+      task.pendingMessages.unshift(...task.pendingSteers);
+      delete task.pendingSteers;
+    }
     if (task.pendingMessages.length && task.conversation_id && ['done', 'ended'].includes(status)) {
       task.prompt = task.pendingMessages.shift();
       this.requeue(task);

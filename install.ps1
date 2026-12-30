@@ -80,7 +80,7 @@ Write-JsonFile $sidecarFile $sidecar
 $hooksFile = Join-Path $stage 'hooks.json'
 $hooks = Get-Content -Raw -Encoding UTF8 -LiteralPath $hooksFile | ConvertFrom-Json
 $group = $hooks.'mini-superagent'
-$handlers = @($group.SessionStart) + @($group.PreInvocation) + @($group.PreToolUse[0].hooks)
+$handlers = @($group.SessionStart) + @($group.PreInvocation) + @($group.Stop) + @($group.PreToolUse[0].hooks)
 foreach ($handler in $handlers) {
     $handler.command = '"' + $runtime + '" ./src/hook.mjs'
 }

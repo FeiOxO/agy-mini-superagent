@@ -216,3 +216,63 @@ test('已报告成功后进程异常退出仍阻断依赖，候选只收录最�
   t.mock.timers.tick(8 * 86400000);
   assert.equal(db.list(scope, { candidates: true }).total, 0);
 });
+
+test('进度报告合并、隔离并按任务节流，终态清除待发进度', t => {
+  const { db, scope } = setup(t);
+  t.mock.timers.enable({ apis: ['Date'], now: 50000 });
+  db.launch(scope, [brief]);
+  const job = db.claim();
+  const worker = scopeFor('worker', scope.roots, job.run);
+  const report = summary => db.report(worker, { status: 'progress', summary });
+  report('准备');
+  report('检查');
+  assert.equal(db.takeReceipt(), null);
+  assert.deepEqual(db.takeProgress('other'), []);
+  assert.deepEqual(db.takeProgress(scope.owner), [job.task_id]);
+  report('复核');
+  assert.deepEqual(db.takeProgress(scope.owner), []);
+  t.mock.timers.tick(60000);
+  assert.deepEqual(db.takeProgress(scope.owner), [job.task_id]);
+  report('收尾');
+  db.complete(job, done);
+  t.mock.timers.tick(60000);
+  assert.deepEqual(db.takeProgress(scope.owner), []);
+  assert.equal(db.get(scope.owner, job.task_id).reports.length, 5);
+});
+
+test('错过本轮调用的纠偏在普通追问前续派，取消清理输入并保留原因', t => {
+  const { db, scope } = setup(t);
+  db.launch(scope, [brief]);
+  const job = db.claim();
+  db.changeRun(job, task => { task.conversation_id = 'worker'; });
+  db.action(scope, job.task_id, 'message', '常规追问');
+  db.action(scope, job.task_id, 'message', '先纠偏', 'steer');
+  db.complete(job, done);
+  const next = db.claim();
+  assert.equal(next.prompt, '先纠偏');
+  assert.deepEqual(next.pendingMessages, ['常规追问']);
+  db.action(scope, job.task_id, 'cancel', '已解决');
+  db.complete(next, done);
+  const final = db.get(scope.owner, job.task_id);
+  assert.deepEqual(final.pendingMessages, []);
+  assert.equal(final.cancel_reason, '已解决');
+});
+
+test('后台未清空时禁止成功放行，已确认空闲时正常结算', t => {
+  const { db, scope } = setup(t);
+  for (const idle of [true, false]) {
+    const batch = db.launch(scope, [brief, { ...brief, depends_on_index: [0] }], true);
+    const job = db.claim();
+    const worker = scopeFor('worker-' + idle, scope.roots, job.run);
+    db.report(worker, done);
+    const event = { fullyIdle: false, terminationReason: 'NO_TOOL_CALL' };
+    assert.equal(db.workerStop(worker, event).decision, 'continue');
+    assert.deepEqual(db.workerStop(worker, event), {});
+    assert.equal(db.claim(), null);
+    if (idle) db.workerStop(worker, { fullyIdle: true });
+    db.complete(job, done);
+    assert.equal(db.get(scope.owner, job.task_id).status, idle ? 'done' : 'blocked');
+    if (idle) db.complete(db.claim(), done);
+    else assert.equal(db.get(scope.owner, batch.tasks[1].task_id).status, 'cancelled');
+  }
+});

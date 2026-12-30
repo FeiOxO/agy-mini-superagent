@@ -20,9 +20,11 @@ function harness(t, overrides = {}) {
   };
   delete env.ANTIGRAVITY_CONVERSATION_ID;
   delete env.AGY_MINI_RUN;
-  const hook = (event, extra = {}) => {
+  const hook = (event, extra = {}, run = '') => {
     const input = JSON.stringify({ hookEventName: event, conversationId: 'parent-A', workspacePaths: [dir], ...extra });
-    const result = spawnSync(process.execPath, ['src/hook.mjs'], { cwd: root, env, input, encoding: 'utf8' });
+    const result = spawnSync(process.execPath, ['src/hook.mjs'], {
+      cwd: root, env: { ...env, AGY_MINI_RUN: run }, input, encoding: 'utf8'
+    });
     assert.equal(result.status, 0, result.stderr);
     return JSON.parse(result.stdout);
   };
@@ -170,4 +172,32 @@ test('退避中取消会停止续跑', { timeout: 15000 }, async t => {
   const result = await call('wait', { task_ids: [task_id], timeout_ms: 5000 });
   assert.equal(result.tasks[0].status, 'cancelled');
   assert.ok(!result.tasks[0].retry_at);
+});
+
+test('运行中纠偏仅注入目标子会话一次，Stop 检测后台活动并限制续轮', { timeout: 18000 }, async t => {
+  const { call, hook } = harness(t);
+  const { task_id } = await call('launch', { title: '运行中纠偏', brief: 'SLOW_FIXTURE' });
+  let conversationId;
+  for (let i = 0; i < 50; i++) {
+    conversationId = (await call('inspect', { task_id })).conversation_id;
+    if (conversationId) break;
+    await delay(100);
+  }
+  assert.ok(conversationId);
+  await call('message', { task_id, message: '缩小范围', mode: 'steer' });
+  await call('message', { task_id, message: '排到下一轮' });
+  assert.deepEqual(hook('PreInvocation'), {});
+  assert.deepEqual(hook('PreInvocation', { conversationId }, 'stale-run'), {});
+  assert.deepEqual(hook('PreInvocation', { conversationId }), { injectSteps: [{ userMessage: '[派发方纠偏] 缩小范围' }] });
+  assert.deepEqual(hook('PreInvocation', { conversationId }), {});
+  assert.deepEqual((await call('inspect', { task_id })).pending_messages, ['排到下一轮']);
+  const event = { conversationId, fullyIdle: false, terminationReason: 'NO_TOOL_CALL' };
+  assert.equal(hook('Stop', event).decision, 'continue');
+  assert.deepEqual(hook('Stop', { ...event, continuationActive: true }), {});
+  assert.ok((await call('inspect', { task_id })).background);
+  hook('Stop', { conversationId, fullyIdle: true });
+  assert.ok(!(await call('inspect', { task_id })).background);
+  await call('cancel', { task_id, reason: '用户撤回' });
+  const final = await call('wait', { task_ids: [task_id], timeout_ms: 5000 });
+  assert.equal(final.tasks[0].cancel_reason, '用户撤回');
 });

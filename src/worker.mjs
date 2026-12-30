@@ -21,6 +21,7 @@ function promptFor(job) {
   const lines = [
     `你是派发任务 ${job.task_id} 的执行会话，任务标题为 ${job.title}。`,
     '只执行本轮简报中的工作，不再派发任务。长任务可调用 dispatch_report(status="progress") 提交进度与 plan。',
+    '有后台命令或子任务时，先等待并核对结果，再提交终态。无法核实时请报告 blocked。',
     '完成后给出结构化结果。done 表示已完成，blocked 表示需要权限或补充信息，failed 表示执行失败。',
     'summary 给出简短结论，detail 记录改动、验证和遗留问题。保留用户已有工作。',
     `当前目录：${job.workspace}`

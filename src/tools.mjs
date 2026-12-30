@@ -35,10 +35,10 @@ export const tools = [
     workspace, include_archived: { type: 'boolean' }
   }),
   tool('inspect', '查看原简报、子会话 ID、计划和历次报告。', { task_id }, ['task_id']),
-  tool('message', '追问或续派。运行中的任务会在本轮结束后接收追问。', {
-    task_id, message: text('补充要求')
+  tool('message', '追问或续派。queue 排到下一轮，steer 在本轮下次模型调用前纠偏，错过时转入下一轮。', {
+    task_id, message: text('补充要求'), mode: { type: 'string', enum: ['queue', 'steer'] }
   }, ['task_id', 'message']),
-  tool('cancel', '取消排队或运行中的任务。', { task_id }, ['task_id']),
+  tool('cancel', '取消排队或运行中的任务。', { task_id, reason: text('可选的取消原因') }, ['task_id']),
   tool('wait', '有限等待一个或多个任务全部结束。超时返回当前进度。', {
     task_ids: { ...array(task_id), minItems: 1 }, timeout_ms: { type: 'integer', minimum: 0, maximum: 60000 }
   }, ['task_ids']),
@@ -86,7 +86,8 @@ export async function operate(db, scope, name, args = {}, signal) {
     case 'dispatch_retry':
     case 'dispatch_archive':
     case 'dispatch_restore': {
-      const task = db.action(scope, args.task_id, name.slice('dispatch_'.length), args.message);
+      const action = name.slice('dispatch_'.length);
+      const task = db.action(scope, args.task_id, action, action === 'cancel' ? args.reason : args.message, args.mode);
       if (task.status === 'queued') await startRunner();
       return task;
     }
