@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 export const dataFile = join(process.env.AGY_MINI_HOME || join(homedir(), '.agy-mini-superagent'), 'dispatch.sqlite');
-export const version = '0.2.2';
+export const version = '0.3.0';
 export const active = task => ['running', 'queued'].includes(task.status);
 const id = prefix => `${prefix}-${randomUUID().slice(0, 13)}`;
 const week = 7 * 24 * 3600 * 1000;

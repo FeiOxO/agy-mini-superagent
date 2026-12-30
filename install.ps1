@@ -73,8 +73,11 @@ if (existsSync(file)) {
     $changes = foreach ($file in Get-ChildItem -LiteralPath $stage -File -Recurse) {
         $relative = $file.FullName.Substring($stage.Length + 1)
         $target = Join-Path $destination $relative
-        if (!(Test-Path -LiteralPath $target -PathType Leaf)) { throw "Missing installed file: $relative" }
-        if ((Get-FileHash -LiteralPath $target).Hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) {
+        if (!(Test-Path -LiteralPath $target)) {
+            [pscustomobject]@{ Source = $file.FullName; Target = $target; Original = $null }
+        } elseif (!(Test-Path -LiteralPath $target -PathType Leaf)) {
+            throw "Expected a file at $relative"
+        } elseif ((Get-FileHash -LiteralPath $target).Hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) {
             [pscustomobject]@{ Source = $file.FullName; Target = $target; Original = [IO.File]::ReadAllBytes($target) }
         }
     }
@@ -86,8 +89,14 @@ if (existsSync(file)) {
     $written = [Collections.Generic.List[object]]::new()
     try {
         foreach ($change in $changes) {
-            $written.Add($change)
-            Copy-Item -LiteralPath $change.Source -Destination $change.Target -Force
+            if ($null -eq $change.Original) {
+                [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($change.Target))
+                [IO.File]::Copy($change.Source, $change.Target, $false)
+                $written.Add($change)
+            } else {
+                $written.Add($change)
+                Copy-Item -LiteralPath $change.Source -Destination $change.Target -Force
+            }
             if ((Get-FileHash -LiteralPath $change.Target).Hash -ne (Get-FileHash -LiteralPath $change.Source).Hash) {
                 throw "Could not verify $($change.Target)"
             }
@@ -95,7 +104,11 @@ if (existsSync(file)) {
         Test-Plugin $destination
     } catch {
         foreach ($change in $written) {
-            [IO.File]::WriteAllBytes($change.Target, $change.Original)
+            if ($null -eq $change.Original) {
+                Remove-Item -LiteralPath $change.Target -Force
+            } else {
+                [IO.File]::WriteAllBytes($change.Target, $change.Original)
+            }
         }
         throw
     } finally {

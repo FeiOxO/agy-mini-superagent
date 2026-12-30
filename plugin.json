@@ -1,10 +1,11 @@
 {
   "name": "agy-mini-superagent",
   "displayName": "Mini Superagent · 派发工作台",
-  "version": "0.2.2",
-  "description": "把任务派给独立的 Antigravity 会话，在侧栏查看并发、依赖、报告和批次进度，支持追问、取消、重试和归档。",
+  "version": "0.3.0",
+  "description": "在侧栏调整并发上限，将任务派给 Antigravity 或 DeepSeek Harness，管理依赖、追问、取消和批次报告。",
   "keywords": ["agents", "dispatch", "orchestration", "task-board"],
   "suggestedPrompts": [
+    "用派发工作台交给 DeepSeek Harness 只读检查当前项目的 README，收到报告后汇总。",
     "用派发工作台并行检查这个项目的测试覆盖和文档缺口，只读检查，收到报告后汇总。",
     "列出当前会话派出的任务，解释哪些任务在等待前置条件。"
   ]
