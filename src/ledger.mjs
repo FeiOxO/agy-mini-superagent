@@ -105,7 +105,7 @@ export class Ledger {
     if (!Number.isInteger(maxWorkers) || maxWorkers < 1 || maxWorkers > 16) {
       throw new Error('AGY_MINI_WORKERS 需为 1–16 的整数');
     }
-    this.maxWorkers = maxWorkers;
+    this.defaultWorkers = maxWorkers;
     this.maxTasks = Number(process.env.AGY_MINI_MAX_TASKS || 64);
     if (!Number.isSafeInteger(this.maxTasks) || this.maxTasks < 1) {
       throw new Error('AGY_MINI_MAX_TASKS 需为正整数');
@@ -115,9 +115,12 @@ export class Ledger {
     this.db = new DatabaseSync(file);
     this.db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;');
     const schema = () => this.db.prepare('PRAGMA user_version').get().user_version;
-    if (schema() === 2) return;
     try {
-      this.transaction(() => this.migrate(schema()));
+      if (schema() !== 2) this.transaction(() => this.migrate(schema()));
+      this.db.exec(`CREATE TABLE IF NOT EXISTS scheduler (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        max_workers INTEGER NOT NULL CHECK(max_workers BETWEEN 1 AND 16)
+      )`);
     } catch (error) {
       this.db.close();
       throw error;
@@ -157,6 +160,20 @@ export class Ledger {
   }
 
   close() { this.db.close(); }
+
+  get maxWorkers() {
+    return this.db.prepare('SELECT max_workers FROM scheduler WHERE singleton=1').get()?.max_workers ?? this.defaultWorkers;
+  }
+
+  setWorkers(value) {
+    if (!Number.isInteger(value) || value < 1 || value > 16) throw new Error('并发上限需为 1–16 的整数');
+    return this.transaction(() => {
+      this.db.prepare(`INSERT INTO scheduler VALUES (1,?)
+        ON CONFLICT(singleton) DO UPDATE SET max_workers=excluded.max_workers`).run(value);
+      return !!this.db.prepare(`SELECT 1 FROM tasks WHERE status='queued'
+        AND (SELECT count(*) FROM tasks WHERE status='running') < ? LIMIT 1`).get(value);
+    });
+  }
 
   transaction(fn) {
     this.db.exec('BEGIN IMMEDIATE');

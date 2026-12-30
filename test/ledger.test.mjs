@@ -23,6 +23,28 @@ function setup(t, slots = 2) {
   return { db, second, scope, dir };
 }
 
+test('已打开的调度器共享并发设置，降额保留在途任务，重开后仍优先使用已保存的上限', t => {
+  const { db, second, scope, dir } = setup(t, 1);
+  db.launch(scope, [brief, brief, brief, brief]);
+  const first = second.claim();
+  assert.equal(db.claim(), null);
+  assert.equal(db.setWorkers(3), true);
+  const next = second.claim();
+  const third = db.claim();
+  assert.equal(second.list(scope).running, 3);
+  assert.equal(second.setWorkers(1), false);
+  assert.equal(db.list(scope).running, 3);
+  for (const job of [next, third]) {
+    db.complete(job, done);
+    assert.equal(second.claim(), null);
+  }
+  db.complete(first, done);
+  assert.ok(second.claim());
+  for (const invalid of [0, 17, 1.2, '2', null]) assert.throws(() => db.setWorkers(invalid), /并发上限/);
+  const reopened = new Ledger(join(dir, 'ledger.sqlite'), 6);
+  try { assert.equal(reopened.maxWorkers, 1); } finally { reopened.close(); }
+});
+
 test('批次整体验证，跨会话读写和目录逃逸均被拒绝', t => {
   const { db, scope } = setup(t);
   assert.throws(() => db.launch(scope, [brief, { ...brief, depends_on_index: [1] }], true), /序号/);

@@ -73,6 +73,7 @@ function summary(tasks) {
   const problems = tasks.filter(issue);
   const finished = tasks.filter(task => !active(task) && task.status !== 'cancelled');
   $('running').textContent = `${state.running}/${state.max_workers}`;
+  $('draining').hidden = state.running <= state.max_workers;
   $('queued').textContent = tasks.filter(task => task.status === 'queued').length;
   $('done').textContent = complete.length;
   $('issues').textContent = problems.length;
@@ -235,6 +236,10 @@ async function refresh() {
     const data = await api('board');
     if (generation !== state.generation) return;
     Object.assign(state, data);
+    if (!state.savingWorkers) {
+      $('workers').value = String(state.max_workers);
+      $('workers').disabled = false;
+    }
     const all = [...new Set([...state.folders, ...state.tasks.map(task => task.workspace)])];
     if (JSON.stringify(all) !== state.previous) {
       options($('workspace'), all, true);
@@ -349,6 +354,24 @@ document.querySelectorAll('[data-tab]').forEach(tab => {
   tab.onclick = () => { state.tab = tab.dataset.tab; render(); };
 });
 $('workspace').onchange = render;
+for (let count = 1; count <= 16; count++) $('workers').add(new Option(`${count} 项`, String(count)));
+$('workers').onchange = async event => {
+  const control = event.target;
+  const limit = Number(control.value);
+  control.disabled = true;
+  state.savingWorkers = true;
+  try {
+    const result = await api('action', { action: 'workers', args: { max_workers: limit } });
+    state.max_workers = result.max_workers;
+    notify(`全局并发上限已保存为 ${result.max_workers} 项`);
+  } catch (error) { notify(error.message); }
+  finally {
+    state.savingWorkers = false;
+    control.value = String(state.max_workers);
+    control.disabled = false;
+    await refresh();
+  }
+};
 $('routing').onchange = async event => {
   const control = event.target;
   const target = control.value;

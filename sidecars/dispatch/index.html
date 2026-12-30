@@ -20,9 +20,14 @@
       <select id="workspace" aria-label="筛选工作区"><option value="">全部工作区</option></select>
       <button id="refresh" class="quiet">刷新</button>
     </div>
-    <label class="route">主会话模式
-      <select id="routing" disabled><option value="">按需派发</option></select>
-    </label>
+    <div class="settings">
+      <label>主会话模式
+        <select id="routing" disabled><option value="">按需派发</option></select>
+      </label>
+      <label>全局并发上限
+        <select id="workers" disabled></select>
+      </label>
+    </div>
     <section class="overview" aria-label="任务统计">
       <div class="numbers">
         <div><span>全局并发</span><strong id="running">–</strong></div>
@@ -31,6 +36,7 @@
         <div><span>待处理</span><strong id="issues">–</strong></div>
       </div>
       <div id="bar"></div>
+      <p id="draining" hidden>已有任务继续执行，空出并发位后再启动排队任务。</p>
       <div id="stats"></div>
     </section>
     <nav aria-label="任务筛选">

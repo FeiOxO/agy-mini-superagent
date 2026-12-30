@@ -64,8 +64,10 @@ h3 { font-size: 15px; font-weight: 620; }
 .mark i:last-child { height: 13px; }
 .toolbar { margin-bottom: 11px; }
 .toolbar select { flex: 1; text-overflow: ellipsis; }
-.route { grid-template-columns: auto minmax(0,1fr); align-items: center; gap: 10px; margin-bottom: 12px; }
-.route select { text-overflow: ellipsis; }
+.settings { display: grid; grid-template-columns: minmax(0, 1fr) 100px; gap: 12px; margin-bottom: 12px; }
+.settings label { min-width: 0; }
+.settings select { text-overflow: ellipsis; }
+#draining { margin-top: 8px; color: var(--ms-amber); font-size: 13px; }
 .overview, article, .empty {
   background: var(--ms-panel); border: 1px solid var(--ms-line); border-radius: 12px; padding: 14px;
 }

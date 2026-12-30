@@ -145,6 +145,13 @@ try {
   await click('已归档');
   await click('恢复');
   await click('全部');
+  const workers = page.getByLabel('全局并发上限');
+  await workers.selectOption('1');
+  await page.getByText('全局并发上限已保存为 1 项').waitFor();
+  await page.reload();
+  await page.locator('#running').filter({ hasText: '0/1' }).waitFor();
+  await setHostTheme(page, true);
+  assert.equal(await workers.inputValue(), '1');
   const titles = ['整理验收清单', '复核需求范围', '核对用户手册'];
   const card = title => page.locator('article').filter({ hasText: title });
   for (const title of titles) {
@@ -154,8 +161,16 @@ try {
     await click('确认派发');
     await card(title).waitFor();
   }
+  await page.locator('#running').filter({ hasText: '1/1' }).waitFor();
+  await page.locator('#queued').filter({ hasText: '2' }).waitFor();
+  await workers.selectOption('6');
   await page.locator('#running').filter({ hasText: '3/6' }).waitFor();
   for (const title of titles) await card(title).getByText('view_file').waitFor();
+  await workers.selectOption('2');
+  await page.locator('#draining').waitFor();
+  assert.equal(await page.locator('#running').textContent(), '3/2');
+  await workers.selectOption('6');
+  await page.locator('#draining').waitFor({ state: 'hidden' });
   await page.setViewportSize({ width: 910, height: 930 });
   await checkContrast(page, true);
   await noOverflow();
