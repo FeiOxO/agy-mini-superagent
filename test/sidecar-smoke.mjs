@@ -11,6 +11,59 @@ import { fileURLToPath } from 'node:url';
 import { Ledger, scopeFor } from '../src/ledger.mjs';
 
 const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE || 'playwright');
+
+// The Sidecar SDK applies host variables inline. In particular, --muted is a
+// surface in Antigravity and can be almost indistinguishable from a dark card.
+async function setHostTheme(page, dark) {
+  const cssVariables = dark
+    ? { '--background': '#282c34', '--foreground': '#abb2bf', '--muted': '#2d3038', '--accent': '#61afef' }
+    : { '--background': '#fafafa', '--foreground': '#333333', '--muted': '#f1f3f7', '--accent': '#e7eafa' };
+  await page.evaluate(cssVariables => {
+    window.postMessage({ type: 'theme-change', payload: { cssVariables } }, '*');
+  }, cssVariables);
+  await page.waitForFunction(background => document.documentElement.style.getPropertyValue('--background') === background,
+    cssVariables['--background']);
+}
+
+async function checkContrast(page, dark) {
+  const samples = await page.evaluate(() => {
+    const samples = [];
+    const fields = [
+      'h1, h2, h3, button, select, label, input, textarea, legend, .dep > span',
+      '.numbers span, strong, #stats span, .status, .time, .summary, .tags span, .batch span',
+      'footer, .meta, .muted, pre, .report p, .empty p, #notice, #error, #confirmTitle'
+    ].join(', ');
+    for (const el of document.querySelectorAll(fields)) {
+      if (!el.getClientRects().length || el.disabled || el.type === 'checkbox') continue;
+      let surface = el;
+      while (surface && getComputedStyle(surface).backgroundColor === 'rgba(0, 0, 0, 0)') surface = surface.parentElement;
+      const background = getComputedStyle(surface).backgroundColor;
+      const name = el.id || el.className || el.tagName;
+      samples.push({ name, text: getComputedStyle(el).color, background });
+      if (el.placeholder) samples.push({ name: `${name} placeholder`, text: getComputedStyle(el, '::placeholder').color, background });
+    }
+    return samples;
+  });
+  function luminance(color) {
+    const [r, g, b] = color.match(/\d+/g).slice(0, 3).map(value => {
+      const channel = Number(value) / 255;
+      return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  }
+  const title = samples.find(sample => sample.name === 'H1');
+  assert.equal(luminance(title.background) < 0.2, dark, '页面应跟随反重力主题');
+  let minimum = Infinity;
+  for (const { name, text, background } of samples) {
+    const a = luminance(text);
+    const b = luminance(background);
+    const ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+    minimum = Math.min(minimum, ratio);
+    assert.ok(ratio >= 4.5, `${name} ${text} on ${background} contrast ${ratio.toFixed(2)}`);
+  }
+  console.log(`${dark ? 'Dark' : 'Light'} ${page.viewportSize().width}px: ${samples.length} text samples, minimum contrast ${minimum.toFixed(2)}:1`);
+}
+
 const root = fileURLToPath(new URL('../', import.meta.url));
 const temp = mkdtempSync(join(tmpdir(), 'mini-web-'));
 const workspace = join(temp, 'Project Atlas');
@@ -49,6 +102,15 @@ try {
   await page.goto(`${url}/?conversationId=${scope.owner}&token=${token}`);
   const click = name => page.getByRole('button', { name, exact: true }).first().click();
   const noOverflow = async () => assert.equal(await page.evaluate(() => document.body.scrollWidth <= innerWidth), true);
+  await page.getByText('会话名额 0/64').waitFor();
+  await page.emulateMedia({ colorScheme: 'light' });
+  await checkContrast(page, false);
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await checkContrast(page, true);
+  await setHostTheme(page, true);
+  await checkContrast(page, true);
+  await page.emulateMedia({ colorScheme: 'light' });
+  await checkContrast(page, true);
   await page.getByLabel('主会话模式').selectOption('auto');
   await page.getByText(/已开启必派发/).waitFor();
   await click('＋ 派发');
@@ -63,11 +125,13 @@ try {
   await page.getByLabel('任务简报').last().fill('等待两份报告后整理缺口。');
   await page.getByRole('checkbox', { name: '任务 1' }).last().check();
   await page.getByRole('checkbox', { name: '任务 2' }).last().check();
+  await checkContrast(page, true);
   await click('确认派发');
   await page.getByText('已结算 3/3').waitFor();
   await click('汇总检查结果');
   const dependencies = await page.locator('#record .meta').innerText();
   assert.match(dependencies, /前置任务 t-[^、]+、t-/);
+  await checkContrast(page, true);
   await page.getByRole('button', { name: '关闭' }).click();
   await page.getByLabel('主会话模式').selectOption('');
   await page.getByText('已恢复按需派发').waitFor();
@@ -92,6 +156,9 @@ try {
   }
   await page.locator('#running').filter({ hasText: '3/6' }).waitFor();
   for (const title of titles) await card(title).getByText('view_file').waitFor();
+  await page.setViewportSize({ width: 910, height: 930 });
+  await checkContrast(page, true);
+  await noOverflow();
   await click('整理验收清单');
   await page.getByLabel('追问时机').selectOption('steer');
   await page.getByLabel('追问内容').fill('检查验收标准。');
@@ -104,13 +171,19 @@ try {
   await page.setViewportSize({ width: 290, height: 720 });
   await page.emulateMedia({ colorScheme: 'dark' });
   await noOverflow();
+  await checkContrast(page, true);
+  await setHostTheme(page, false);
+  await checkContrast(page, false);
+  await setHostTheme(page, true);
   for (const title of titles) {
     await card(title).getByRole('button', { name: '取消', exact: true }).click();
+    if (title === titles[0]) await checkContrast(page, true);
     await click('取消任务');
     await card(title).locator('.status').filter({ hasText: /正在取消|已取消/ }).waitFor();
   }
   for (const title of titles) await card(title).locator('.status.cancelled').waitFor();
   await page.locator('#running').filter({ hasText: '0/6' }).waitFor();
+  await checkContrast(page, true);
   assert.deepEqual(errors, []);
   console.log('Sidecar SDK + Chromium passed: authentication, routing, batch, multiple dependencies, followup, steering, archive, restore, 3 independent launches (3/6), cancel (0/6), narrow dark pane');
 } finally {

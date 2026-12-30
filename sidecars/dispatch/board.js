@@ -10,6 +10,24 @@ const host = window.sidecar;
 const state = { tasks: [], folders: [], tab: 'all', selected: null, busy: false, generation: 0 };
 let noticeTimer;
 
+// Antigravity can use a different theme from Windows. The SDK updates the
+// root's inline CSS variables both on initial load and on live theme changes.
+function syncTheme() {
+  const root = document.documentElement;
+  const style = getComputedStyle(root);
+  const rgb = /^rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(style.backgroundColor);
+  if (!style.getPropertyValue('--background').trim() || !rgb) {
+    delete root.dataset.theme;
+    return;
+  }
+  const [red, green, blue] = rgb.slice(1).map(Number);
+  const brightness = 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+  root.dataset.theme = brightness < 128 ? 'dark' : 'light';
+}
+
+new MutationObserver(syncTheme).observe(document.documentElement, { attributeFilter: ['style'] });
+syncTheme();
+
 function node(tag, text, style) {
   const element = document.createElement(tag);
   if (text !== undefined) element.textContent = text;
@@ -141,7 +159,9 @@ function card(task) {
   if (task.plan.length) tags.append(node('span', `计划 ${task.plan.filter(step => step.status === 'done').length}/${task.plan.length}`));
   if (task.report_count) tags.append(node('span', `${task.report_count} 条报告`));
   if (task.followups) tags.append(node('span', `${task.followups} 条待追问`));
-  item.append(tags, actions(task));
+  const footer = node('div', undefined, 'task-footer');
+  footer.append(tags, actions(task));
+  item.append(footer);
   return item;
 }
 
