@@ -5,6 +5,7 @@ import { startRunner } from './worker.mjs';
 
 const db = new Ledger();
 const run = process.env.AGY_MINI_RUN;
+const chat = process.argv.includes('--chat');
 const available = run ? tools.filter(tool => ['dispatch_report', 'dispatch_workspaces'].includes(tool.name)) : tools;
 const pending = new Map();
 const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
@@ -40,6 +41,10 @@ async function receive(line) {
       try {
         if (!available.some(tool => tool.name === params.name)) throw new Error('工具不可用');
         const args = params.arguments ?? {};
+        // Standalone MCP clients predate the chat opt-in and expect a timed wait.
+        if (!chat && params.name === 'dispatch_wait' && args.wait_for_completion === undefined) {
+          args.wait_for_completion = true;
+        }
         const envOwner = process.env.ANTIGRAVITY_CONVERSATION_ID;
         const scope = args.dispatch_context || !envOwner
           ? db.context(args.dispatch_context)

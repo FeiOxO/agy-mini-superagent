@@ -16,15 +16,16 @@ const spec = {
   handoff_reason: text('交接理由，复用会话时必填')
 };
 const dispatch_context = text('宿主 Hook 自动填入。若宿主提示缺少上下文，使用本会话 SessionStart 提供的值。');
+const background = '任务已交给后台。其余独立请求可立即派发。派完后简短确认并结束本轮，收到回执再汇总。仅当用户本条消息明确要求同步等待时才调用 dispatch_wait，禁止轮询。';
 function tool(name, description, fields = {}, required) {
   return { name: `dispatch_${name}`, description, inputSchema: object({ ...fields, dispatch_context }, required) };
 }
 
 export const tools = [
-  tool('launch', '立即把任务派给独立的 agy 后台会话并返回任务 ID。continue_task_id 用于续派。', {
+  tool('launch', '异步派发，立即返回任务 ID。continue_task_id 用于续派。派完即简短确认并结束本轮，收到报告后再处理。', {
     ...spec, continue_task_id: task_id
   }, ['title', 'brief']),
-  tool('launch_many', '一次派发 1–16 项任务。depends_on_index 从零起算，只能引用本批前面的任务。批次结束时汇总。', {
+  tool('launch_many', '一次异步派发 1–16 项。独立任务并行。depends_on_index 从零起算，只能引用本批前面的任务。派完即结束本轮，批次结束时汇总。', {
     tasks: { ...array(object({ ...spec, depends_on_index: array({ type: 'integer', minimum: 0 }) }, ['title', 'brief'])), minItems: 1 }
   }, ['tasks']),
   tool('workspaces', '列出当前会话可选的本机工作目录。'),
@@ -39,8 +40,10 @@ export const tools = [
     task_id, message: text('补充要求'), mode: { type: 'string', enum: ['queue', 'steer'] }
   }, ['task_id', 'message']),
   tool('cancel', '取消排队或运行中的任务。', { task_id, reason: text('可选的取消原因') }, ['task_id']),
-  tool('wait', '有限等待一个或多个任务全部结束。超时返回当前进度。', {
-    task_ids: { ...array(task_id), minItems: 1 }, timeout_ms: { type: 'integer', minimum: 0, maximum: 60000 }
+  tool('wait', '仅当用户当前消息明确要求同步等待时使用。普通派发确认后立即结束本轮，禁止用此工具轮询。聊天中默认只返回快照。', {
+    task_ids: { ...array(task_id), minItems: 1 },
+    wait_for_completion: { type: 'boolean', description: '仅在用户明确要求等结果再继续时设为 true。后台汇总无需等待。' },
+    timeout_ms: { type: 'integer', minimum: 0, maximum: 60000, description: '同步等待上限，默认 15000 毫秒' }
   }, ['task_ids']),
   tool('report', '仅执行会话可用。提交进度或终态报告，终态在 agy 进程结束时结算。', {
     task_id, status: { type: 'string', enum: ['done', 'failed', 'blocked', 'progress'] },
@@ -65,12 +68,12 @@ export async function operate(db, scope, name, args = {}, signal) {
       }
       const [task] = db.launch(scope, [args]).tasks;
       await startRunner();
-      return task;
+      return { ...task, next_step: background };
     }
     case 'dispatch_launch_many': {
       const batch = db.launch(scope, args.tasks, true);
       await startRunner();
-      return batch;
+      return { ...batch, next_step: background };
     }
     case 'dispatch_candidates': {
       const limit = args.limit ?? 5;
@@ -89,19 +92,25 @@ export async function operate(db, scope, name, args = {}, signal) {
       const action = name.slice('dispatch_'.length);
       const task = db.action(scope, args.task_id, action, action === 'cancel' ? args.reason : args.message, args.mode);
       if (task.status === 'queued') await startRunner();
-      return task;
+      return action === 'message' || action === 'retry' ? { ...task, next_step: background } : task;
     }
     case 'dispatch_wait': {
       if (!Array.isArray(args.task_ids) || !args.task_ids.length || args.task_ids.length > 16) {
         throw new Error('task_ids 需要 1–16 个任务 ID');
       }
+      if (args.wait_for_completion !== undefined && typeof args.wait_for_completion !== 'boolean') {
+        throw new Error('wait_for_completion 必须是布尔值');
+      }
       const timeout = args.timeout_ms ?? 15000;
       if (!Number.isInteger(timeout) || timeout < 0 || timeout > 60000) throw new Error('timeout_ms 范围为 0–60000');
+      const wait = args.wait_for_completion === true;
       const end = Date.now() + timeout;
       while (true) {
         const tasks = args.task_ids.map(ref => db.card(db.get(scope.owner, ref)));
-        if (!tasks.some(active)) return { timed_out: false, tasks };
-        if (Date.now() >= end) return { timed_out: true, tasks };
+        if (!tasks.some(active)) return { timed_out: false, pending: false, tasks };
+        if (!wait || Date.now() >= end) {
+          return { timed_out: wait, pending: true, tasks, next_step: '任务仍在后台执行。请简短确认并结束本轮，收到回执后再处理，勿重复等待或查询。' };
+        }
         await delay(Math.min(300, end - Date.now()), undefined, { signal });
       }
     }

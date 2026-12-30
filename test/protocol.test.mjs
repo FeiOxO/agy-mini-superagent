@@ -13,7 +13,7 @@ import { Ledger } from '../src/ledger.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
-function harness(t, overrides = {}) {
+function harness(t, overrides = {}, { chat = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'mini mcp 测试-'));
   const env = {
     ...process.env, AGY_MINI_HOME: dir, AGY_MINI_WORKERS: '2',
@@ -32,7 +32,9 @@ function harness(t, overrides = {}) {
   const start = hook('SessionStart');
   const message = start.injectSteps[0].systemMessage.systemMessage;
   const key = message.match(/dispatch_context="([^"]+)"/)[1];
-  const child = spawn(process.execPath, ['src/mcp.mjs'], { cwd: root, env, windowsHide: true });
+  const config = JSON.parse(readFileSync(join(root, 'mcp_config.json'), 'utf8'));
+  const args = chat ? config.mcpServers.ms.args.map(arg => arg.replace('${PLUGIN_ROOT}', root)) : ['src/mcp.mjs'];
+  const child = spawn(process.execPath, args, { cwd: root, env, windowsHide: true });
   let errors = '';
   child.stderr.on('data', data => { errors += data; });
   const replies = new Map();
@@ -90,6 +92,7 @@ test('后台批次、进程间并发、会话恢复与收件箱去重', { timeou
     { title: '异常', brief: 'FAIL_FIXTURE' }
   ] });
   const task_ids = batch.tasks.map(task => task.task_id);
+  assert.match(batch.next_step, /结束本轮/);
   assert.equal(batch.tasks[0].status, 'queued');
   const second = await call('launch', { title: '另一批工作', brief: '输出 C' });
   const all = await call('wait', { task_ids: [...task_ids, second.task_id], timeout_ms: 18000 });
@@ -100,10 +103,80 @@ test('后台批次、进程间并发、会话恢复与收件箱去重', { timeou
   assert.ok(hook('PreInvocation').injectSteps);
   assert.ok(hook('PreInvocation').injectSteps);
   assert.deepEqual(hook('PreInvocation'), {});
-  await call('launch', { title: '续派', brief: '再看一次', continue_task_id: task_ids[0] });
+  const continued = await call('launch', { title: '续派', brief: '再看一次', continue_task_id: task_ids[0] });
+  assert.match(continued.next_step, /结束本轮/);
   const followup = await call('wait', { task_ids: [task_ids[0]], timeout_ms: 10000 });
   assert.equal(followup.tasks[0].conversation_id, all.tasks[0].conversation_id);
   assert.equal(followup.tasks[0].summary, '续派完成');
+});
+
+test('同一主会话连续三次派发，聊天里的 60 秒等待请求立即返回，三个子进程同时执行', { timeout: 18000 }, async t => {
+  const { call, hook } = harness(t, { AGY_MINI_WORKERS: '6' }, { chat: true });
+  const task_ids = [];
+  try {
+    for (const title of ['任务 A', '任务 B', '任务 C']) {
+      const task = await call('launch', { title, brief: 'SLOW_FIXTURE' });
+      assert.match(task.next_step, /结束本轮/);
+      task_ids.push(task.task_id);
+      const input = { task_ids: [task.task_id], timeout_ms: 60000 };
+      const args = {
+        ServerName: 'agy-mini-superagent_ms', ToolName: 'dispatch_wait',
+        Arguments: task_ids.length === 1 ? JSON.stringify(input) : input
+      };
+      const patch = hook('PreToolUse', { toolCall: { name: 'call_mcp_tool', args } }).overwrite.Arguments;
+      const params = typeof patch === 'string' ? JSON.parse(patch) : patch;
+      assert.equal(params.timeout_ms, 0);
+      const snapshot = await call('wait', params);
+      assert.equal(snapshot.pending, true);
+      assert.equal(snapshot.timed_out, false);
+      assert.match(snapshot.next_step, /结束本轮/);
+    }
+    let board;
+    for (let i = 0; i < 55; i++) {
+      board = await call('list');
+      if (board.tasks.every(task => task.activity === 'view_file')) break;
+      await delay(100);
+    }
+    assert.equal(board.running, 3);
+    assert.equal(board.max_workers, 6);
+    assert.equal(board.tasks.length, 3);
+    assert.ok(board.tasks.every(task => task.activity === 'view_file' && task.conversation_id));
+    assert.equal(new Set(board.tasks.map(task => task.conversation_id)).size, 3);
+    assert.equal((await call('wait', { task_ids })).pending, true);
+    const withoutHook = await call('wait', { task_ids, timeout_ms: 60000 });
+    assert.equal(withoutHook.pending, true);
+    assert.equal(withoutHook.timed_out, false);
+    const timed = await call('wait', { task_ids, wait_for_completion: true, timeout_ms: 20 });
+    assert.equal(timed.timed_out, true);
+    assert.equal(timed.pending, true);
+    await assert.rejects(call('wait', { task_ids, wait_for_completion: 'true' }), /布尔值/);
+  } finally {
+    for (const task_id of task_ids) {
+      const task = await call('inspect', { task_id });
+      if (['queued', 'running'].includes(task.status)) await call('cancel', { task_id });
+    }
+    if (task_ids.length) await call('wait', { task_ids, wait_for_completion: true, timeout_ms: 5000 });
+  }
+});
+
+test('直接工具和通用 MCP 入口只在明确选择同步等待时保留等待时长', { timeout: 14000 }, async t => {
+  const { call, hook, key } = harness(t, {}, { chat: true });
+  const { task_id } = await call('launch', { title: '同步等待', brief: '检查' });
+  const args = { task_ids: [task_id], timeout_ms: 60000 };
+  const name = 'mcp_agy-mini-superagent_ms_dispatch_wait';
+  const fast = hook('PreToolUse', { toolCall: { name, args } });
+  assert.deepEqual(fast.overwrite, { dispatch_context: key, timeout_ms: 0, wait_for_completion: false });
+  const sync = { ...args, wait_for_completion: true };
+  const direct = hook('PreToolUse', { toolCall: { name, args: sync } });
+  assert.deepEqual(direct.overwrite, { dispatch_context: key });
+  const lazy = hook('PreToolUse', { toolCall: {
+    name: 'call_mcp_tool', args: { ServerName: 'agy-mini-superagent_ms', ToolName: 'dispatch_wait', Arguments: JSON.stringify(sync) }
+  } });
+  const params = JSON.parse(lazy.overwrite.Arguments);
+  assert.deepEqual(params, { ...sync, dispatch_context: key });
+  const complete = await call('wait', params);
+  assert.equal(complete.pending, false);
+  assert.equal(complete.tasks[0].status, 'done');
 });
 
 test('等待不占住 MCP，另一请求可终止已启动的子进程', { timeout: 20000 }, async t => {

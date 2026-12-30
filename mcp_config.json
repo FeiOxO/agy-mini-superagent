@@ -2,7 +2,7 @@
   "mcpServers": {
     "ms": {
       "command": "node",
-      "args": ["${PLUGIN_ROOT}/src/mcp.mjs"],
+      "args": ["${PLUGIN_ROOT}/src/mcp.mjs", "--chat"],
       "tools": {
         "dispatch_launch": { "eager": true },
         "dispatch_launch_many": { "eager": true },

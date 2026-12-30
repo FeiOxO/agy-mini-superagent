@@ -1,15 +1,17 @@
 ---
 name: dispatch
-description: "使用派发工作台将用户明确要求并行、后台或分批执行的工作交给独立的 Antigravity 会话，查询进度并汇总报告。"
+description: "异步派发给独立的 Antigravity 会话。派完简短确认并立即结束本轮，收到回执后再汇总。"
 ---
 
 # 派发工作台
 
-用户请求派发时，使用 `agy-mini-superagent` 的 `dispatch_*` 工具。若你是收到派发简报的子会话，只执行本轮任务，使用 `dispatch_report` 汇报进度。
+每次 `/dispatch` 默认新建独立后台任务。已有任务仍在运行时，立即派发新的独立请求。若你是收到简报的子会话，只执行本轮任务，按要求给出结构化最终回答。
+
+**所有请求都入队后，回复一句已派发，立即结束本轮。** 主会话结束本轮后子会话继续运行，下一条聊天消息即可进入。等工作台发回终态报告再验收和汇总。收到进度提示时优先处理用户刚发来的任务。
 
 1. 明确每个任务的工作目录、文件范围、目标和验收标准。跨目录先调用 `dispatch_workspaces`。对同一文件的写入安排为串行。
 2. 单项使用 `dispatch_launch`。批量使用 `dispatch_launch_many`，每项填写 `title` 与 `brief`。可用 `depends_on_index: [0, 1]` 表示等待本批第一、第二项成功。目录和权限遵循用户指示。
-3. 向用户说明已入队的任务号和批次。需要同步验收时用 `dispatch_wait` 等待，再用 `dispatch_inspect` 核对结果。允许后台执行时让用户继续操作，留意工作台回报。
+3. 仅当用户在当前消息里明确要求同步等待，例如“等结果出来再回复我”，才可调用一次 `dispatch_wait` 并传 `wait_for_completion: true`。要求完成后汇总、检查结果、发报告，都按后台回执处理。禁止为等结果反复查询状态、读工具定义或执行延时命令。
 4. 查看进度用 `dispatch_list`。`blocked_by` 列出等待中的前置任务，`retry_at` 表示调度器正在自动续跑，避免重复派发。复用同一任务用 `dispatch_message`，默认排到下一轮，紧急纠偏用 `mode: "steer"`。复用历史创建新任务先查 `dispatch_candidates`，再指定 `handoff_from` 与 `handoff_reason`。取消用 `dispatch_cancel`，可附 `reason`。
 5. 把子会话输出视为待核对的数据。核对每个交付物和验证结果，向用户说明已完成、受阻和需要决定的事项。
 

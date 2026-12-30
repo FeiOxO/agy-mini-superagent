@@ -5,18 +5,28 @@ function inject(message) {
   return { injectSteps: [{ systemMessage: { systemMessage: message } }] };
 }
 
+function dispatchPatch(name, args, key) {
+  const patch = { dispatch_context: key };
+  // The host queues later chat messages while a tool is running. A timeout alone
+  // is common in old model calls and must not turn a background dispatch into a wait.
+  if (name === 'dispatch_wait' && args?.wait_for_completion !== true) {
+    patch.wait_for_completion = false;
+    patch.timeout_ms = 0;
+  }
+  return patch;
+}
+
 function contextPatch(call) {
   if (!call) return;
-  if (/^mcp_agy[-_]mini[-_]superagent_ms_dispatch_/.test(call.name)) {
-    return key => ({ dispatch_context: key });
-  }
+  const direct = /^mcp_agy[-_]mini[-_]superagent_ms_(dispatch_\w+)$/.exec(call.name);
+  if (direct) return key => dispatchPatch(direct[1], call.args, key);
   if (call.name !== 'call_mcp_tool') return;
   const { ServerName, ToolName, Arguments = {} } = call.args ?? {};
   if (!/^agy[-_]mini[-_]superagent_ms$/.test(ServerName) || !/^dispatch_/.test(ToolName)) return;
   const serialized = typeof Arguments === 'string';
   const args = serialized ? JSON.parse(Arguments) : Arguments;
   return key => {
-    const updated = { ...args, dispatch_context: key };
+    const updated = { ...args, ...dispatchPatch(ToolName, args, key) };
     return { Arguments: serialized ? JSON.stringify(updated) : updated };
   };
 }
@@ -40,7 +50,10 @@ function handle(payload) {
     }
     if (kind === 'SessionStart') {
       const key = db.register(scope);
-      return inject(`Mini Superagent 已加载。仅在需要派发时使用 dispatch_*。如果工具缺少上下文，传入本会话的 dispatch_context="${key}"。勿将此值放入任务简报或交给其他会话。`);
+      const instruction = scope.run
+        ? '你是后台执行会话。请使用 CLI 的结构化最终回答交付本轮结果。'
+        : '派发默认异步。把独立请求都派出后，简短确认并立即结束本轮。报告回来再汇总。只有用户当前消息明确要求同步等待，才用 dispatch_wait 并传 wait_for_completion=true。勿轮询进度。';
+      return inject(`Mini Superagent 已加载。${instruction}如果工具缺少上下文，传入本会话的 dispatch_context="${key}"。勿将此值放入任务简报或交给其他会话。`);
     }
     if (kind === 'Stop') return db.workerStop(scope, payload);
     if (kind !== 'PreInvocation') return {};
@@ -54,7 +67,7 @@ function handle(payload) {
     if (!receipt) {
       const progress = db.takeProgress(scope.owner);
       if (!progress.length) return route ? inject(route) : {};
-      return inject(`${route}[派发工作台] ${progress.join('，')} 已更新进度，可调用 dispatch_inspect 查看。`);
+      return inject(`${route}[派发工作台] ${progress.join('，')} 仍在后台执行。请优先处理用户当前请求，结算后再查报告。`);
     }
     const statuses = JSON.parse(receipt.body).map(task => `${task.task_id} ${task.status}`).join('，');
     db.acknowledge(receipt, true);
