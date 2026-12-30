@@ -4,7 +4,8 @@ const labels = {
   interrupted: '已中断', blocked: '受阻', ended: '待核实', progress: '进度'
 };
 const active = task => ['queued', 'running'].includes(task.status);
-const issue = task => ['failed', 'blocked', 'interrupted', 'ended'].includes(task.status);
+const issue = task => task.needs_input || ['failed', 'blocked', 'interrupted', 'ended'].includes(task.status);
+const executor = task => task.executor === 'deepseek' ? 'DeepSeek Harness' : 'Antigravity';
 const folder = path => path.split(/[\\/]/).filter(Boolean).at(-1) || path;
 const host = window.sidecar;
 const state = { tasks: [], folders: [], tab: 'all', selected: null, busy: false, generation: 0 };
@@ -111,7 +112,8 @@ async function mutate(action, args, text) {
 function cancel(task) {
   const dialog = $('confirm');
   dialog.returnValue = 'no';
-  $('confirmTitle').textContent = task.title;
+  $('confirmTitle').textContent = task.executor === 'deepseek' && task.status === 'running'
+    ? `将停止「${task.title}」所在 Harness 会话的全部工作和排队消息。` : task.title;
   dialog.addEventListener('close', () => {
     if (dialog.returnValue === 'yes') mutate('cancel', { task_id: task.task_id }, '取消请求已提交');
   }, { once: true });
@@ -128,7 +130,8 @@ function actions(task, detail = false) {
     if (!task.cancelling) panel.append(button('取消', () => cancel(task), 'danger'));
   } else {
     if (!task.successor && (issue(task) || task.status === 'cancelled')) {
-      panel.append(button('重试', () => mutate('retry', ref, '已重新排队')));
+      const label = task.reconnect === 'cancel' ? '重新取消' : task.reconnect ? '重新连接' : '重试';
+      panel.append(button(label, () => mutate('retry', ref, task.reconnect ? '正在连接原任务' : '已重新排队')));
     }
     panel.append(button('归档', () => mutate('archive', ref, '已归档')));
   }
@@ -137,6 +140,7 @@ function actions(task, detail = false) {
 
 function status(task) {
   if (task.cancelling) return node('span', '正在取消', 'status running');
+  if (task.needs_input) return node('span', '等待你处理', 'status blocked');
   if (task.retry_at) return node('span', `${duration(task.retry_at - Date.now())}后续跑`, 'status retry');
   if (task.status === 'running' && task.background) return node('span', '后台收尾', 'status running');
   return node('span', labels[task.status], `status ${task.status}`);
@@ -154,7 +158,7 @@ function card(task) {
   const tags = node('div', undefined, 'tags');
   const path = node('span', folder(task.workspace));
   path.title = task.workspace;
-  tags.append(path);
+  tags.append(path, node('span', executor(task)));
   if (task.attempt > 1) tags.append(node('span', `第 ${task.attempt} 轮`));
   if (task.retry_health) tags.append(node('span', `自动重试 ${task.retry_health.attempts} 次`));
   if (task.plan.length) tags.append(node('span', `计划 ${task.plan.filter(step => step.status === 'done').length}/${task.plan.length}`));
@@ -277,16 +281,19 @@ async function inspect(id, update = false) {
     if (id !== state.selected || (update && !$('detail').open)) return;
     state.detailTime = task.updated_at;
     const record = $('record');
-    const meta = [task.task_id, task.workspace];
+    const meta = [task.task_id, `执行端 ${executor(task)}`, task.workspace];
     if (task.task_dir) meta.push(`独立目录 ${task.task_dir}`);
     if (task.conversation_id) meta.push(`子会话 ${task.conversation_id}`);
+    if (task.deepseek_run_id) meta.push(`Harness 运行 ${task.deepseek_run_id}`);
+    if (task.model) meta.push(`模型 ${task.model}`);
+    if (task.activity) meta.push(task.activity);
     if (task.depends_on.length) meta.push(`前置任务 ${task.depends_on.join('、')}`);
     if (task.handoff_from) meta.push(`交接自 ${task.handoff_from} · ${task.handoff_reason}`);
     if (task.successor) meta.push(`已交接至 ${task.successor}`);
     if (task.retry_health) meta.push(`已自动重试 ${task.retry_health.attempts} 次，最近故障 ${task.retry_health.last_error}`);
     if (task.last_steer_at) meta.push(`最近一次纠偏注入于 ${new Date(task.last_steer_at).toLocaleTimeString('zh-CN')}`);
     record.replaceChildren(status(task), node('h3', task.title), node('p', meta.join('\n'), 'meta'));
-    if (task.conversation_id && host.ui?.toggleConversation) {
+    if (task.executor !== 'deepseek' && task.conversation_id && host.ui?.toggleConversation) {
       record.append(button('打开子会话', () => host.ui.toggleConversation(task.conversation_id), 'quiet'));
     }
     record.append(node('h3', '任务简报'), node('pre', task.brief));
@@ -306,7 +313,8 @@ async function inspect(id, update = false) {
       record.append(entry);
     }
     record.append(actions(task, true));
-    $('follow').hidden = task.archived || task.cancelling || !!task.successor || ['cancelled', 'queued'].includes(task.status);
+    $('follow').hidden = task.archived || task.cancelling || !!task.successor || !!task.reconnect ||
+      !!task.needs_input || ['cancelled', 'queued'].includes(task.status);
     $('mode').hidden = task.status !== 'running';
     if (!update) {
       $('message').value = '';
@@ -336,11 +344,38 @@ function updateItems() {
     }
   });
   $('add').disabled = items.length >= 16;
+  updateDeepSeekStatus();
+}
+
+async function updateDeepSeekStatus() {
+  const status = $('deepseekStatus');
+  const selected = $('items').querySelector('select[name=executor] option[value=deepseek]:checked');
+  if (!selected) {
+    status.hidden = true;
+    state.probe = null;
+    return;
+  }
+  if (!status.hidden) return;
+  status.hidden = false;
+  status.className = '';
+  status.textContent = '正在检查 dsh-baton MCP 连接…';
+  const probe = state.probe = api('action', { action: 'deepseek' });
+  try {
+    const result = await probe;
+    if (state.probe !== probe) return;
+    status.textContent = result.message;
+    status.className = result.connected ? 'connected' : 'warning';
+  } catch (error) {
+    if (state.probe !== probe) return;
+    status.textContent = error.message;
+    status.className = 'warning';
+  }
 }
 
 function addItem() {
   const item = $('item').content.firstElementChild.cloneNode(true);
   item.id = crypto.randomUUID();
+  item.querySelector('select').onchange = updateDeepSeekStatus;
   item.querySelector('.remove').onclick = () => { item.remove(); updateItems(); };
   $('items').append(item);
   updateItems();
@@ -405,7 +440,10 @@ $('briefs').onsubmit = event => {
   const items = [...$('items').children];
   const tasks = items.map(item => {
     const selected = [...item.querySelectorAll('.dependencies input:checked')];
-    const task = { title: item.querySelector('input[name=title]').value, brief: item.querySelector('textarea').value };
+    const task = {
+      title: item.querySelector('input[name=title]').value, brief: item.querySelector('textarea').value,
+      executor: item.querySelector('select[name=executor]').value
+    };
     if ($('target').value) task.workspace = $('target').value;
     if (selected.length) task.depends_on_index = selected.map(el => items.findIndex(other => other.id === el.value));
     return task;

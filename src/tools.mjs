@@ -11,7 +11,11 @@ const workspace = text('工作区绝对路径或唯一的文件夹名，默认�
 const spec = {
   title: text('简短任务标题'), brief: text('工作目标、文件范围、限制和验收方式'), workspace,
   cwd: text('工作区内已有目录的绝对路径。同时提供 workspace 时以 workspace 为准'),
-  model: text('可选的 agy 模型 ID'), agent_preset: text('可选的 agy agent 名称'),
+  executor: {
+    type: 'string', enum: ['antigravity', 'deepseek'],
+    description: '默认 antigravity。用户指定 DeepSeek 或 DeepSeek Harness 时选 deepseek，经 dsh-baton MCP 执行。交接沿用原执行端。'
+  },
+  model: text('指定执行端的模型名称或 ID，省略时使用该端默认模型'), agent_preset: text('可选的 agy agent 名称'),
   depends_on: array(task_id), handoff_from: text('同目录已结束的任务 ID，复用子会话并创建新任务'),
   handoff_reason: text('交接理由，复用会话时必填')
 };
@@ -61,7 +65,7 @@ export async function operate(db, scope, name, args = {}, signal) {
   switch (name) {
     case 'dispatch_launch': {
       if (args.continue_task_id) {
-        if (args.depends_on?.length || args.handoff_from || args.workspace || args.cwd || args.model || args.agent_preset) {
+        if (args.depends_on?.length || args.handoff_from || args.workspace || args.cwd || args.model || args.agent_preset || args.executor) {
           throw new Error('续派沿用原任务设置，请只填写 continue_task_id、title 和 brief');
         }
         return operate(db, scope, 'dispatch_message', { task_id: args.continue_task_id, message: args.brief });
@@ -91,7 +95,7 @@ export async function operate(db, scope, name, args = {}, signal) {
     case 'dispatch_restore': {
       const action = name.slice('dispatch_'.length);
       const task = db.action(scope, args.task_id, action, action === 'cancel' ? args.reason : args.message, args.mode);
-      if (task.status === 'queued') await startRunner();
+      if (task.status === 'queued' || (action === 'retry' && task.status === 'running')) await startRunner();
       return action === 'message' || action === 'retry' ? { ...task, next_step: background } : task;
     }
     case 'dispatch_wait': {

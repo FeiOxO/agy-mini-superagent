@@ -15,8 +15,13 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 
 function harness(t, overrides = {}, { chat = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'mini mcp 测试-'));
+  const configFile = join(dir, 'mcp_config.json');
+  writeFileSync(configFile, JSON.stringify({
+    mcpServers: { 'dsh-baton': { command: process.execPath, args: [join(root, 'test', 'fixtures', 'baton.mjs')] } }
+  }));
   const env = {
     ...process.env, AGY_MINI_HOME: dir, AGY_MINI_WORKERS: '2',
+    AGY_MINI_MCP_CONFIG: configFile,
     AGY_MINI_CLI: join(root, 'test', 'fixtures', 'agy.mjs'), ...overrides
   };
   delete env.ANTIGRAVITY_CONVERSATION_ID;
@@ -66,6 +71,103 @@ function harness(t, overrides = {}, { chat = false } = {}) {
   });
   return { call, send, hook, key, dir };
 }
+
+const sends = dir => readFileSync(join(dir, 'sends.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+
+test('混合执行端共享批次，DeepSeek 通过 MCP 收发、续派和交接，保留原会话', { timeout: 20000 }, async t => {
+  const { call, hook, dir } = harness(t);
+  const batch = await call('launch_many', { tasks: [
+    { title: '核对', brief: '独立检查', executor: 'deepseek', model: 'fixture' },
+    { title: '反重力汇总', brief: '整理两项', depends_on_index: [0] },
+    { title: 'DeepSeek 复核', brief: '检查汇总', executor: 'deepseek', depends_on_index: [1] }
+  ] });
+  const task_ids = batch.tasks.map(task => task.task_id);
+  const { tasks } = await call('wait', { task_ids });
+  assert.deepEqual(tasks.map(task => task.status), ['done', 'done', 'done']);
+  assert.deepEqual(tasks.map(task => task.executor), ['deepseek', 'antigravity', 'deepseek']);
+  assert.notEqual(tasks[0].conversation_id, tasks[2].conversation_id);
+  const [first, last] = sends(dir);
+  assert.ok(first.new_session);
+  assert.equal(first.cwd, dir);
+  assert.equal(first.model, 'fixture');
+  assert.match(last.message, /首次执行完成/);
+  assert.match((await call('inspect', { task_id: task_ids[1] })).reports[0].detail, /DeepSeek 检查完成/);
+  assert.ok(hook('PreInvocation').injectSteps);
+  assert.deepEqual(hook('PreInvocation'), {});
+  const task_id = task_ids[0];
+  await call('message', { task_id, message: '补充检查' });
+  const [continued] = (await call('wait', { task_ids: [task_id] })).tasks;
+  assert.equal(continued.conversation_id, first.session_id);
+  assert.notEqual(continued.deepseek_run_id, first.run_id);
+  assert.equal(continued.summary, 'DeepSeek 续派完成');
+  const handoff = { title: '交接', brief: '再核对', handoff_from: task_id, handoff_reason: '用户追问' };
+  await assert.rejects(call('launch', { ...handoff, executor: 'antigravity' }), /原执行端/);
+  const successor = await call('launch', handoff);
+  assert.equal(successor.executor, 'deepseek');
+  const [finished] = (await call('wait', { task_ids: [successor.task_id] })).tasks;
+  assert.equal(finished.conversation_id, first.session_id);
+  assert.equal(finished.summary, 'DeepSeek 续派完成');
+});
+
+test('DeepSeek 运行中纠偏跟随新运行号，授权等待占用并发位，取消传递至原会话', { timeout: 15000 }, async t => {
+  const { call, dir } = harness(t);
+  const launch = brief => call('launch', { title: 'DeepSeek', brief, executor: 'deepseek' });
+  const first = await launch('STEER_WAIT');
+  const second = await launch('NEED_INPUT');
+  const task_ids = [first.task_id, second.task_id];
+  try {
+    for (let i = 0; i < 60; i++) {
+      const tasks = (await call('list')).tasks;
+      if (tasks.some(task => task.needs_input) && tasks.every(task => task.deepseek_run_id)) break;
+      await delay(100);
+    }
+    const waiting = await call('inspect', { task_id: second.task_id });
+    assert.equal(waiting.needs_input, true);
+    assert.equal((await call('list')).running, 2);
+    await call('message', { task_id: first.task_id, message: '补查边界', mode: 'steer' });
+    await call('cancel', { task_id: second.task_id });
+    const { tasks } = await call('wait', { task_ids, timeout_ms: 4000 });
+    assert.equal(tasks[0].summary, '纠偏完成');
+    assert.ok(tasks[0].last_steer_at);
+    assert.equal(tasks[0].followups, 0);
+    assert.equal(tasks[1].status, 'cancelled');
+    assert.equal(readFileSync(join(dir, `${waiting.deepseek_run_id}.cancel`), 'utf8'), 'yes');
+    const steering = sends(dir).filter(entry => entry.mode === 'steer');
+    assert.equal(steering.length, 1);
+    assert.equal(steering[0].run_id, tasks[0].deepseek_run_id);
+    assert.equal(steering[0].session_id, tasks[0].conversation_id);
+  } finally {
+    for (const task of (await call('list')).tasks) {
+      if (task.status === 'running') await call('cancel', { task_id: task.task_id });
+    }
+    await call('wait', { task_ids, timeout_ms: 4000 });
+  }
+});
+
+test('MCP 断线只重连原运行，派发回包丢失、扣费失败及后台未结算均不重放', { timeout: 20000 }, async t => {
+  const { call, dir } = harness(t);
+  const cases = ['DROP_ONCE', 'LOST_SEND', 'NO_BALANCE', 'BACKGROUND', 'STOPPED', 'INTERRUPTED', 'PLAIN_TEXT'];
+  const batch = await call('launch_many', { tasks: cases.map(brief => ({ title: brief, brief, executor: 'deepseek' })) });
+  const result = await call('wait', { task_ids: batch.tasks.map(task => task.task_id) });
+  assert.deepEqual(result.tasks.map(task => task.status), ['done', 'blocked', 'failed', 'blocked', 'cancelled', 'interrupted', 'ended']);
+  assert.equal(sends(dir).length, cases.length);
+  assert.match(result.tasks[1].summary, /派发未确认/);
+});
+
+test('缺失或禁用 dsh-baton 时明确受阻，执行端错误整批拒绝', { timeout: 10000 }, async t => {
+  const { call, dir } = harness(t);
+  const deepseek = { title: '检查', brief: '只读', executor: 'deepseek' };
+  await assert.rejects(call('launch_many', { tasks: [deepseek, { ...deepseek, executor: 'other' }] }), /执行端/);
+  await assert.rejects(call('launch', { ...deepseek, agent_preset: 'a' }), /agent_preset/);
+  assert.equal((await call('list')).total, 0);
+  for (const server of [undefined, { disabled: true }]) {
+    writeFileSync(join(dir, 'mcp_config.json'), JSON.stringify({ mcpServers: { 'dsh-baton': server } }));
+    const task = await call('launch', deepseek);
+    const [finished] = (await call('wait', { task_ids: [task.task_id] })).tasks;
+    assert.equal(finished.status, 'blocked');
+    assert.match(finished.summary, /启用 dsh-baton/);
+  }
+});
 
 test('真实 stdio MCP 握手，Hook 绑定上下文，缺少会话时拒绝读取', { timeout: 10000 }, async t => {
   const { call, send, hook, key, dir } = harness(t);

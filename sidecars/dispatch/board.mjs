@@ -1,6 +1,6 @@
 import { scopeFor } from '../../src/ledger.mjs';
 import { operate } from '../../src/tools.mjs';
-import { startRunner } from '../../src/worker.mjs';
+import { checkDeepSeek, startRunner } from '../../src/worker.mjs';
 
 const actions = new Set(['launch', 'launch_many', 'inspect', 'message', 'retry', 'cancel', 'archive', 'restore']);
 
@@ -23,6 +23,7 @@ export function registerBoard(app, db) {
   app.api('/api/action', async data => {
     const scope = current(data);
     if (data.action === 'target') return { target: db.setTarget(scope, data.args?.target) };
+    if (data.action === 'deepseek') return checkDeepSeek();
     if (data.action === 'workers') {
       if (db.setWorkers(data.args?.max_workers)) await startRunner();
       return { max_workers: db.maxWorkers };

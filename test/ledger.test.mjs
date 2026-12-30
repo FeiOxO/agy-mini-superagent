@@ -45,6 +45,47 @@ test('已打开的调度器共享并发设置，降额保留在途任务，重�
   try { assert.equal(reopened.maxWorkers, 1); } finally { reopened.close(); }
 });
 
+test('旧账本中的执行端默认为反重力，DeepSeek 会话不能冒充本机子会话', t => {
+  const { db, scope } = setup(t);
+  const [legacy, remote] = db.launch(scope, [brief, { ...brief, executor: 'deepseek' }]).tasks;
+  db.db.prepare(`UPDATE tasks SET doc=json_remove(doc,'$.executor') WHERE id=?`).run(legacy.task_id);
+  assert.equal(db.claim().executor, 'antigravity');
+  const job = db.claim();
+  assert.equal(job.task_id, remote.task_id);
+  db.changeRun(job, task => { task.conversation_id = 'session-external'; });
+  const other = scopeFor('session-external', scope.roots);
+  assert.equal(db.worker(other), null);
+  assert.throws(() => db.report({ ...other, run: job.run }, done), /Harness/);
+});
+
+test('调度中断后原地认领 Harness 运行，保留并发位和取消状态，旧调度器不能结算', t => {
+  const { db, second, scope } = setup(t, 1);
+  db.launch(scope, [{ ...brief, executor: 'deepseek' }, brief]);
+  const original = db.claim(0);
+  db.changeRun(original, task => {
+    task.conversation_id = 'session-one';
+    task.deepseek_run_id = 'hrun-one';
+  });
+  db.action(scope, original.task_id, 'cancel');
+  assert.ok(second.recover());
+  assert.equal(db.list(scope).running, 1);
+  const resumed = second.claim();
+  assert.equal(resumed.attempt, 1);
+  assert.equal(resumed.deepseek_run_id, 'hrun-one');
+  assert.equal(resumed.cancelling, true);
+  assert.equal(db.claim(), null);
+  assert.equal(db.complete(original, done), false);
+  second.complete(resumed, { status: 'blocked', summary: '连接中断', unconfirmed: true });
+  assert.equal(db.get(scope.owner, original.task_id).reconnect, 'cancel');
+  assert.throws(() => db.action(scope, original.task_id, 'message', '追问'), /重新连接/);
+  db.action(scope, original.task_id, 'retry');
+  const retry = db.claim();
+  assert.equal(retry.deepseek_run_id, 'hrun-one');
+  assert.ok(retry.cancelling);
+  db.complete(retry, { status: 'cancelled', summary: '已取消' });
+  assert.equal(db.claim().executor, 'antigravity');
+});
+
 test('批次整体验证，跨会话读写和目录逃逸均被拒绝', t => {
   const { db, scope } = setup(t);
   assert.throws(() => db.launch(scope, [brief, { ...brief, depends_on_index: [1] }], true), /序号/);

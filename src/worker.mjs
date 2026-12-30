@@ -5,7 +5,8 @@ import { dirname, isAbsolute, join, relative } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { Ledger, scopeFor } from './ledger.mjs';
+import { Ledger, scopeFor, structuredReport } from './ledger.mjs';
+import { probeBaton, runDeepSeek } from './baton.mjs';
 
 const resultSchema = {
   type: 'object',
@@ -18,11 +19,13 @@ const resultSchema = {
 };
 
 function promptFor(job) {
+  const deepseek = job.executor === 'deepseek';
   const lines = [
     `你是派发任务 ${job.task_id} 的执行会话，任务标题为 ${job.title}。`,
-    '只执行本轮简报中的工作，不再派发任务。仅在需要中途汇报且已获授权时，才用 dispatch_report(status="progress") 提交进度。',
+    deepseek ? '只执行本轮简报中的工作，不再派发任务。'
+      : '只执行本轮简报中的工作，不再派发任务。仅在需要中途汇报且已获授权时，才用 dispatch_report(status="progress") 提交进度。',
     '有后台命令或子任务时，先等待并核对结果，再提交终态。无法核实时请报告 blocked。',
-    '直接在 CLI 最终回答中给出含 status、summary、detail 的 JSON 对象，由工作台自动接收。请勿调用 dispatch_report 提交终态。',
+    '最终回答只输出含 status、summary、detail 三个字符串的 JSON 对象，由工作台自动接收。请勿调用 dispatch_report 提交终态。',
     'done 表示已完成，blocked 表示需要权限或补充信息，failed 表示执行失败。遇到权限拒绝时停止对应操作，说明受阻原因。',
     'summary 给出简短结论，detail 记录改动、验证和遗留问题。保留用户已有工作。',
     `当前目录：${job.workspace}`
@@ -59,6 +62,10 @@ function childEnvironment(run) {
   }
   if (run) delete env.AGY_MINI_PREPARE;
   return env;
+}
+
+export function checkDeepSeek() {
+  return probeBaton(childEnvironment(''));
 }
 
 function terminate(child) {
@@ -126,15 +133,8 @@ export function parseResult(result) {
     const code = result?.error?.status_code ?? result?.error?.code ?? result?.status_code;
     return cliFailure(summary, code);
   }
-  for (let report of [result.structured_output, result.response]) {
-    if (!report) continue;
-    if (typeof report === 'string') {
-      try { report = JSON.parse(report); } catch { continue; }
-    }
-    if (['done', 'blocked', 'failed'].includes(report?.status) && typeof report.summary === 'string' && report.summary.trim()) {
-      return { status: report.status, summary: report.summary.trim(), detail: String(report.detail ?? '') };
-    }
-  }
+  const report = structuredReport(result.structured_output) ?? structuredReport(result.response);
+  if (report) return report;
   const text = String(result.response || '').trim();
   if (!text && reportDenied(result.error)) return deniedReport;
   return { status: 'ended', summary: text || '回合已结束，未收到明确结论', detail: text };
@@ -199,9 +199,13 @@ async function prepareDirectory(ledger, job) {
 }
 
 async function runJob(ledger, job) {
+  if (job.deepseek_run_id) return runDeepSeek(ledger, job, childEnvironment(''));
   const cwd = await prepareDirectory(ledger, job);
   const current = ledger.get(job.owner, job.task_id);
   if (current.run !== job.run || current.cancelling) return { status: 'cancelled', summary: '已取消' };
+  if (job.executor === 'deepseek') {
+    return runDeepSeek(ledger, job, childEnvironment(''), promptFor({ ...job, workspace: cwd }));
+  }
   const [executable, ...args] = cliCommand(job);
   const child = spawn(executable, args, {
     cwd, env: childEnvironment(job.run), windowsHide: true,

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -31,7 +31,7 @@ async function checkContrast(page, dark) {
     const fields = [
       'h1, h2, h3, button, select, label, input, textarea, legend, .dep > span',
       '.numbers span, strong, #stats span, .status, .time, .summary, .tags span, .batch span',
-      'footer, .meta, .muted, pre, .report p, .empty p, #notice, #error, #confirmTitle'
+      'footer, .meta, .muted, pre, .report p, .empty p, #notice, #error, #confirmTitle, #deepseekStatus, #draining'
     ].join(', ');
     for (const el of document.querySelectorAll(fields)) {
       if (!el.getClientRects().length || el.disabled || el.type === 'checkbox') continue;
@@ -65,6 +65,7 @@ async function checkContrast(page, dark) {
 }
 
 const root = fileURLToPath(new URL('../', import.meta.url));
+const plugin = process.env.AGY_MINI_TEST_PLUGIN || root;
 const temp = mkdtempSync(join(tmpdir(), 'mini-web-'));
 const workspace = join(temp, 'Project Atlas');
 mkdirSync(workspace);
@@ -73,10 +74,15 @@ const db = new Ledger(join(temp, 'dispatch.sqlite'));
 const scope = scopeFor('test-parent', [workspace]);
 db.register(scope);
 db.close();
+const mcpConfig = join(temp, 'mcp_config.json');
+writeFileSync(mcpConfig, JSON.stringify({
+  mcpServers: { 'dsh-baton': { command: process.execPath, args: [join(root, 'test', 'fixtures', 'baton.mjs')] } }
+}));
 const app = spawn(process.execPath, ['main.mjs'], {
-  cwd: join(root, 'sidecars', 'dispatch'), windowsHide: true,
+  cwd: join(plugin, 'sidecars', 'dispatch'), windowsHide: true,
   env: {
     ...process.env, AGY_MINI_HOME: temp, AGY_MINI_WORKERS: '6', AGY_MINI_CLI: join(root, 'test', 'fixtures', 'agy.mjs'),
+    AGY_MINI_MCP_CONFIG: mcpConfig,
     ANTIGRAVITY_AGENTAPI_EXE: join(temp, 'missing-agent-api'),
     ANTIGRAVITY_SIDECAR_UI_TOKEN: token, ANTIGRAVITY_SIDECAR_WEB_PORT: '0',
     ANTIGRAVITY_LS_ADDRESS: 'localhost:0', ANTIGRAVITY_CSRF_TOKEN: 'test'
@@ -118,6 +124,8 @@ try {
   await page.getByLabel('任务标题').fill('检查接口契约');
   await page.getByLabel('任务简报').fill('只读检查接口文档及参数。');
   await click('＋ 添加并行任务');
+  await page.getByLabel('执行端').last().selectOption('deepseek');
+  await page.getByText(/已连接 DeepSeek Harness/).waitFor();
   await page.getByLabel('任务标题').last().fill('复核集成测试');
   await page.getByLabel('任务简报').last().fill('检查集成测试覆盖。');
   await click('＋ 添加并行任务');
@@ -125,10 +133,19 @@ try {
   await page.getByLabel('任务简报').last().fill('等待两份报告后整理缺口。');
   await page.getByRole('checkbox', { name: '任务 1' }).last().check();
   await page.getByRole('checkbox', { name: '任务 2' }).last().check();
+  assert.equal(await page.getByLabel('执行端').last().inputValue(), 'antigravity');
+  if (process.env.BOARD_CREATE_SCREENSHOT) await page.screenshot({ path: process.env.BOARD_CREATE_SCREENSHOT });
   await checkContrast(page, true);
   await click('确认派发');
   await page.getByText('已结算 3/3').waitFor();
+  await page.locator('article').filter({ hasText: '复核集成测试' }).getByText('DeepSeek Harness').waitFor();
+  await click('复核集成测试');
+  assert.match(await page.locator('#record .meta').innerText(), /Harness 运行 hrun-/);
+  await page.locator('#record .report').getByText('DeepSeek 检查完成').waitFor();
+  assert.equal(await page.getByRole('button', { name: '打开子会话' }).count(), 0);
+  await page.getByRole('button', { name: '关闭' }).click();
   await click('汇总检查结果');
+  await page.locator('#record').getByRole('heading', { name: '汇总检查结果' }).waitFor();
   const dependencies = await page.locator('#record .meta').innerText();
   assert.match(dependencies, /前置任务 t-[^、]+、t-/);
   await checkContrast(page, true);
@@ -200,7 +217,7 @@ try {
   await page.locator('#running').filter({ hasText: '0/6' }).waitFor();
   await checkContrast(page, true);
   assert.deepEqual(errors, []);
-  console.log('Sidecar SDK + Chromium passed: authentication, routing, batch, multiple dependencies, followup, steering, archive, restore, 3 independent launches (3/6), cancel (0/6), narrow dark pane');
+  console.log('Sidecar SDK + Chromium passed: authentication, routing, mixed executors, dependencies, followup, steering, archive, restore, live limits (1/1 → 3/6 → 3/2), cancel (0/6), narrow dark pane');
 } finally {
   await browser?.close();
   if (app.exitCode === null) {

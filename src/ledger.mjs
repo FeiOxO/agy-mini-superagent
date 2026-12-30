@@ -11,7 +11,7 @@ export const active = task => ['running', 'queued'].includes(task.status);
 const id = prefix => `${prefix}-${randomUUID().slice(0, 13)}`;
 const week = 7 * 24 * 3600 * 1000;
 const deliveryBackoff = [2000, 4000, 8000];
-const parse = row => JSON.parse(row.doc);
+const parse = row => ({ executor: 'antigravity', ...JSON.parse(row.doc) });
 
 function retryDelays(value = '15000,30000,60000') {
   if (value === 'off') return [];
@@ -36,6 +36,15 @@ export function requireText(value, field, limit = 12000) {
     throw new Error(`${field} 需要 1–${limit} 个字符`);
   }
   return value.trim();
+}
+
+export function structuredReport(value) {
+  if (typeof value === 'string') {
+    try { value = JSON.parse(value); } catch { return; }
+  }
+  if (['done', 'blocked', 'failed'].includes(value?.status) && typeof value.summary === 'string' && value.summary.trim()) {
+    return { status: value.status, summary: value.summary.trim(), detail: String(value.detail ?? '') };
+  }
 }
 
 export function scopeFor(owner, paths, run = '') {
@@ -207,11 +216,13 @@ export class Ledger {
   }
 
   worker(scope) {
-    const worker = this.db.prepare("SELECT doc FROM tasks WHERE worker=? ORDER BY rowid DESC LIMIT 1").get(scope.owner);
+    const worker = this.db.prepare(`SELECT doc FROM tasks WHERE worker=?
+      AND json_extract(doc,'$.executor') IS NOT 'deepseek' ORDER BY rowid DESC LIMIT 1`).get(scope.owner);
     if (scope.run) {
       const current = this.db.prepare("SELECT doc FROM tasks WHERE status='running' AND json_extract(doc,'$.run')=?").get(scope.run);
       if (!current) throw new Error('这轮派发已经结束');
       const task = parse(current);
+      if (task.executor === 'deepseek') throw new Error('DeepSeek 任务由 Harness 回报');
       if (task.conversation_id && task.conversation_id !== scope.owner) throw new Error('子会话不匹配');
       return task;
     }
@@ -287,7 +298,7 @@ export class Ledger {
       const task = parse(row);
       if (selected && task.workspace !== selected) continue;
       if (!archived && task.archived) continue;
-      if (candidates && (active(task) || !task.conversation_id || task.successor || task.status === 'cancelled' ||
+      if (candidates && (active(task) || !task.conversation_id || task.successor || task.reconnect || task.status === 'cancelled' ||
           task.finished_at < Date.now() - week)) continue;
       const card = this.card(task);
       if (candidates) {
@@ -317,6 +328,10 @@ export class Ledger {
         const title = requireText(input.title, 'title', 120);
         const brief = requireText(input.brief, 'brief');
         const source = input.handoff_from ? this.get(scope.owner, input.handoff_from) : null;
+        const executor = input.executor === undefined ? source?.executor ?? 'antigravity' : input.executor;
+        if (!['antigravity', 'deepseek'].includes(executor)) throw new Error('执行端必须是 antigravity 或 deepseek');
+        if (source && executor !== source.executor) throw new Error('交接必须沿用原执行端');
+        if (executor === 'deepseek' && input.agent_preset) throw new Error('agent_preset 仅适用于 Antigravity');
         const directory = this.dispatchDirectory(scope, input, source);
         const deps = new Set(array(input.depends_on, 'depends_on'));
         for (const ref of deps) this.get(scope.owner, ref);
@@ -326,17 +341,20 @@ export class Ledger {
         }
         if (deps.size > 16) throw new Error('前置任务过多');
         const task = {
-          task_id: id('t'), owner: scope.owner, title, brief, workspace: directory,
+          task_id: id('t'), owner: scope.owner, title, brief, workspace: directory, executor,
           batch_id: batchId, depends_on: [...deps], status: 'queued', attempt: 0,
           created_at: Date.now(), archived: false, reports: [], pendingMessages: [], plan: [],
           conversation_id: source?.conversation_id ?? null, summary: '', prompt: brief,
-          model: input.model ? requireText(input.model, 'model', 128) : source?.model,
-          agent_preset: input.agent_preset ? requireText(input.agent_preset, 'agent_preset', 100) : source?.agent_preset ?? process.env.AGY_MINI_WORKER_AGENT
+          model: input.model ? requireText(input.model, 'model', 128) : source?.model
         };
+        if (executor === 'antigravity') {
+          task.agent_preset = input.agent_preset ? requireText(input.agent_preset, 'agent_preset', 100)
+            : source?.agent_preset ?? process.env.AGY_MINI_WORKER_AGENT;
+        }
         task.task_dir = source ? source.task_dir : taskDirectory(directory, task.task_id);
         if (source) {
           if (active(source) || source.archived || source.status === 'cancelled' || !source.conversation_id ||
-              source.successor || source.workspace !== directory) {
+              source.successor || source.reconnect || source.workspace !== directory) {
             throw new Error('交接需要同目录、已结算且尚未交接的可用子会话');
           }
           task.handoff_from = source.task_id;
@@ -377,6 +395,7 @@ export class Ledger {
         }
         if (workspace(scope, task.workspace) !== task.workspace) throw new Error('原工作目录发生变化');
         if (action === 'retry' && active(task)) throw new Error('任务仍在执行');
+        if (task.reconnect && action === 'message') throw new Error('请先重新连接原 DeepSeek 运行');
         if (action === 'message' && task.status === 'cancelled') throw new Error('已取消的任务请使用重试');
         if (action === 'message') {
           const next = requireText(message, 'message');
@@ -398,7 +417,16 @@ export class Ledger {
             task.conversation_id = null;
             task.prompt = task.brief;
           }
-          this.requeue(task);
+          if (task.reconnect) {
+            // This run might still be executing in Harness. Reattach even when the new limit is lower.
+            task.status = 'running';
+            task.runner_pid = null;
+            task.cancelling = task.reconnect === 'cancel';
+            task.activity = '正在重新连接 DeepSeek Harness';
+            task.summary = '';
+            delete task.finished_at;
+            delete task.reconnect;
+          } else this.requeue(task);
         }
         this.save(task);
       } else {
@@ -423,12 +451,24 @@ export class Ledger {
     delete task.background;
     delete task.last_steer_at;
     delete task.lastProgressAt;
+    delete task.deepseek_run_id;
+    delete task.needs_input;
   }
 
   // Claiming the worker slot and validating dependencies share one write lock.
   claim(pid = process.pid) {
     return this.transaction(() => {
       this.cancelDependents();
+      // Rejoining an existing Harness run does not start another model turn.
+      const orphan = this.db.prepare(`SELECT doc FROM tasks WHERE status='running'
+        AND json_extract(doc,'$.deepseek_run_id') IS NOT NULL AND json_extract(doc,'$.runner_pid') IS NULL LIMIT 1`).get();
+      if (orphan) {
+        const task = parse(orphan);
+        task.runner_pid = pid;
+        task.run = randomUUID();
+        this.save(task);
+        return task;
+      }
       const busy = this.db.prepare("SELECT count(*) AS n FROM tasks WHERE status='running'").get().n;
       if (busy >= this.maxWorkers) return null;
       const queue = this.db.prepare("SELECT doc FROM tasks WHERE status='queued' ORDER BY rowid").all().map(parse);
@@ -478,6 +518,16 @@ export class Ledger {
       task.last_steer_at = Date.now();
       this.save(task);
       return messages;
+    });
+  }
+
+  takeDeepSeekSteer(job) {
+    return this.transaction(() => {
+      const task = this.get(job.owner, job.task_id);
+      if (task.run !== job.run || task.cancelling || !task.pendingSteers?.length) return;
+      const message = task.pendingSteers.shift();
+      this.save(task);
+      return message;
     });
   }
 
@@ -606,7 +656,11 @@ export class Ledger {
       if (task.background && ['done', 'ended'].includes(final.status)) {
         final = { status: 'blocked', summary: '进程已退出，宿主仍有后台工作待核实', detail: final.summary };
       }
-      if (task.cancelling) final = { status: 'cancelled', summary: task.cancel_reason || '已取消' };
+      if (result.unconfirmed && task.deepseek_run_id) {
+        task.reconnect = task.cancelling ? 'cancel' : 'wait';
+      } else if (task.cancelling && !result.unconfirmed) {
+        final = { status: 'cancelled', summary: task.cancel_reason || '已取消' };
+      }
       this.finish(task, final.status, final.summary, final.detail);
       this.cancelDependents();
       return true;
@@ -625,6 +679,7 @@ export class Ledger {
     delete task.activity;
     delete task.retry_at;
     delete task.pendingProgress;
+    delete task.needs_input;
     task.cancelling = false;
     if (task.pendingSteers?.length) {
       task.pendingMessages.unshift(...task.pendingSteers);
@@ -655,9 +710,16 @@ export class Ledger {
   recover() {
     return this.transaction(() => {
       const running = this.db.prepare("SELECT doc FROM tasks WHERE status='running'").all().map(parse);
+      let reattach = false;
       for (const task of running) {
         if (alive(task.runner_pid)) continue;
-        if (task.cancelling) this.finish(task, 'cancelled', task.cancel_reason || '已取消');
+        if (task.deepseek_run_id) {
+          delete task.run;
+          task.runner_pid = null;
+          task.activity = '正在恢复 DeepSeek 运行';
+          this.save(task);
+          reattach = true;
+        } else if (task.cancelling) this.finish(task, 'cancelled', task.cancel_reason || '已取消');
         else if (task.retry_at) {
           // During backoff the previous child has exited and the next prompt hasn't been sent.
           task.status = 'queued';
@@ -670,7 +732,7 @@ export class Ledger {
       const old = this.db.prepare(`SELECT doc FROM tasks WHERE status NOT IN ('running','queued')
         AND json_extract(doc,'$.archived')=0 AND json_extract(doc,'$.updated_at')<?`).all(Date.now() - week);
       for (const row of old) this.save({ ...parse(row), archived: true });
-      return !!this.db.prepare("SELECT 1 FROM tasks WHERE status='queued' LIMIT 1").get();
+      return reattach || !!this.db.prepare("SELECT 1 FROM tasks WHERE status='queued' LIMIT 1").get();
     });
   }
 

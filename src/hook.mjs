@@ -52,7 +52,7 @@ function handle(payload) {
       const key = db.register(scope);
       const instruction = scope.run
         ? '你是后台执行会话。请使用 CLI 的结构化最终回答交付本轮结果。'
-        : '派发默认异步。把独立请求都派出后，简短确认并立即结束本轮。报告回来再汇总。只有用户当前消息明确要求同步等待，才用 dispatch_wait 并传 wait_for_completion=true。勿轮询进度。';
+        : '派发默认异步。用户指定用派发工作台交给 DeepSeek Harness 时，在 dispatch_launch 或 dispatch_launch_many 对应任务设置 executor="deepseek"。把独立请求都派出后，简短确认并立即结束本轮。报告回来再汇总。只有用户当前消息明确要求同步等待，才用 dispatch_wait 并传 wait_for_completion=true。勿轮询进度。';
       return inject(`Mini Superagent 已加载。${instruction}如果工具缺少上下文，传入本会话的 dispatch_context="${key}"。勿将此值放入任务简报或交给其他会话。`);
     }
     if (kind === 'Stop') return db.workerStop(scope, payload);

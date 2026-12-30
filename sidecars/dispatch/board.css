@@ -133,6 +133,10 @@ textarea { resize: vertical; display: block; }
 fieldset { padding: 10px 0; border: 0; border-top: 1px solid var(--ms-line); min-width: 0; margin: 12px 0 0; display: grid; gap: 9px; }
 legend { font-weight: 600; }
 #add { padding-inline: 0; }
+.executor { grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 12px; }
+#deepseekStatus { margin-top: 6px; font-size: 13px; color: var(--ms-secondary); }
+#deepseekStatus.connected { color: var(--ms-ok); }
+#deepseekStatus.warning { color: var(--ms-amber); }
 .dep { color: var(--ms-secondary); font-size: 13px; }
 .dependencies { display: flex; gap: 6px 12px; flex-wrap: wrap; margin-top: 5px; }
 .dependencies label { display: flex; align-items: center; color: var(--ms-ink); cursor: pointer; }

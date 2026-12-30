@@ -56,12 +56,19 @@
       <label>工作目录<select id="target" required></select></label>
       <div id="items"></div>
       <button type="button" id="add" class="quiet">＋ 添加并行任务</button>
+      <p id="deepseekStatus" role="status" hidden></p>
       <div class="actions"><button class="primary" id="submit">确认派发</button></div>
     </form>
   </dialog>
   <template id="item">
     <fieldset>
       <div class="row"><legend>任务</legend><button type="button" class="remove quiet">移除</button></div>
+      <label class="executor">执行端
+        <select name="executor">
+          <option value="antigravity">Antigravity</option>
+          <option value="deepseek">DeepSeek Harness</option>
+        </select>
+      </label>
       <input name="title" maxlength="120" required aria-label="任务标题" placeholder="任务标题">
       <textarea name="brief" maxlength="12000" rows="4" required aria-label="任务简报" placeholder="目标、文件范围和验收方式"></textarea>
       <div class="dep" hidden><span>等待以下任务成功</span><div class="dependencies"></div></div>
