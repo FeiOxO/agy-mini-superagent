@@ -73,7 +73,10 @@ try {
   await page.getByLabel('任务简报').fill('SLOW_FIXTURE');
   await click('确认派发');
   await page.getByText('执行中', { exact: true }).waitFor();
-  if (process.env.BOARD_SCREENSHOT) await page.screenshot({ path: process.env.BOARD_SCREENSHOT, fullPage: true });
+  if (process.env.BOARD_SCREENSHOT) {
+    await page.locator('#notice').waitFor({ state: 'hidden' });
+    await page.screenshot({ path: process.env.BOARD_SCREENSHOT, fullPage: true });
+  }
   await page.setViewportSize({ width: 290, height: 720 });
   await page.emulateMedia({ colorScheme: 'dark' });
   await noOverflow();

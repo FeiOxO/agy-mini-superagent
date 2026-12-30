@@ -21,7 +21,7 @@ function harness(t) {
   delete env.ANTIGRAVITY_CONVERSATION_ID;
   delete env.AGY_MINI_RUN;
   const hook = (event, extra = {}) => {
-    const input = JSON.stringify({ event, conversationId: 'parent-A', workspacePaths: [dir], ...extra });
+    const input = JSON.stringify({ hookEventName: event, conversationId: 'parent-A', workspacePaths: [dir], ...extra });
     const result = spawnSync(process.execPath, ['src/hook.mjs'], { cwd: root, env, input, encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
     return JSON.parse(result.stdout);
@@ -67,8 +67,14 @@ test('真实 stdio MCP 握手，Hook 绑定上下文，缺少会话时拒绝读�
   assert.equal((await send('initialize', { protocolVersion: '2025-06-18' })).protocolVersion, '2025-06-18');
   assert.equal((await send('tools/list')).tools.length, 10);
   assert.equal((await call('workspaces')).workspaces[0].path, dir);
-  const result = hook('PreToolUse', { toolName: 'mcp_agy-mini-superagent_ms_dispatch_list', toolArgs: { dispatch_context: 'foreign' } });
-  assert.equal(result.modifiedArgs.dispatch_context, key);
+  const result = hook('PreToolUse', { toolCall: { name: 'mcp_agy-mini-superagent_ms_dispatch_list', args: { dispatch_context: 'foreign' } } });
+  assert.equal(result.overwrite.dispatch_context, key);
+  const args = { ServerName: 'agy-mini-superagent_ms', ToolName: 'dispatch_inspect', Arguments: { task_id: 'test' } };
+  const lazy = hook('PreToolUse', { toolCall: { name: 'call_mcp_tool', args } });
+  assert.deepEqual(lazy.overwrite.Arguments, { task_id: 'test', dispatch_context: key });
+  const serialized = hook('PreToolUse', { toolCall: { name: 'call_mcp_tool', args: { ...args, Arguments: '{}' } } });
+  assert.equal(JSON.parse(serialized.overwrite.Arguments).dispatch_context, key);
+  assert.deepEqual(hook('PreToolUse', { toolCall: { name: 'call_mcp_tool', args: { ...args, ServerName: 'other' } } }), {});
   await assert.rejects(call('list', { dispatch_context: 'wrong-key' }), /会话上下文/);
   assert.equal((await call('list')).total, 0);
 });
@@ -102,11 +108,11 @@ test('等待不占住 MCP，另一请求可终止已启动的子进程', { timeo
   const { task_id } = await call('launch', { title: '取消测试', brief: 'SLOW_FIXTURE' });
   const waiting = call('wait', { task_ids: [task_id], timeout_ms: 14000 });
   for (let i = 0; i < 60; i++) {
-    if ((await call('inspect', { task_id })).activity === 'fixture_read') break;
+    if ((await call('inspect', { task_id })).activity === 'view_file') break;
     await delay(100);
   }
   const current = await call('inspect', { task_id });
-  assert.equal(current.activity, 'fixture_read', current.summary);
+  assert.equal(current.activity, 'view_file', current.summary);
   assert.equal((await call('wait', { task_ids: [task_id], timeout_ms: 0 })).timed_out, true);
   await call('cancel', { task_id });
   assert.equal((await waiting).tasks[0].status, 'cancelled');
@@ -116,4 +122,6 @@ test('结构化阻塞、非结构化输出和显式失败有各自的结算状�
   assert.equal(parseResult({ status: 'SUCCESS', response: '{"status":"blocked","summary":"需要权限"}' }).status, 'blocked');
   assert.equal(parseResult({ status: 'SUCCESS', response: '已返回文本' }).status, 'ended');
   assert.equal(parseResult({ status: 'ERROR', error: 'offline' }).status, 'failed');
+  assert.equal(parseResult({ status: 'WAITING', response: '请授权' }).status, 'blocked');
+  assert.equal(parseResult({ status: 'INTERRUPTED' }).status, 'interrupted');
 });

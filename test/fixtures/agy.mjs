@@ -12,7 +12,7 @@ emit('init', { cwd: process.cwd(), tools: [] });
 const input = JSON.parse(readFileSync(0, 'utf8'));
 const prompt = input.message.content;
 if (input.event !== 'user' || !args.includes('--no-server') || !process.env.AGY_MINI_RUN) process.exit(2);
-emit('step_update', { step_type: 'tool_call', tool_name: 'fixture_read' });
+emit('step_update', { step_type: 'tool_call', tool_info: { name: 'view_file' } });
 if (prompt.includes('SLOW_FIXTURE')) await wait(10000);
 if (prompt.includes('FAIL_FIXTURE')) {
   emit('result', { status: 'ERROR', error: 'fixture exception' });

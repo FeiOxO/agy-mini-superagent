@@ -5,7 +5,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": ".*dispatch_.*",
+        "matcher": "call_mcp_tool|mcp_agy[-_]mini[-_]superagent_ms_dispatch_.*",
         "hooks": [{ "type": "command", "command": "node ./src/hook.mjs", "timeout": 5 }]
       }
     ],

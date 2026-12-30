@@ -20,7 +20,7 @@ export function requireText(value, field, limit = 12000) {
 }
 
 export function scopeFor(owner, paths, run = '') {
-  if (!/^[a-z0-9][a-z0-9_@./-]{0,512}$/i.test(owner || '') || owner.includes('..')) {
+  if (typeof owner !== 'string' || !/^[a-z0-9][a-z0-9_@./-]{0,512}$/i.test(owner) || owner.includes('..')) {
     throw new Error('请在一个已打开的反重力会话中操作');
   }
   const roots = new Set();
@@ -71,7 +71,7 @@ export function alive(pid) {
 }
 
 export function publicTask(task, full = false) {
-  const { run, runner_pid, pendingReport, pendingMessages, prompt, reports, brief, ...card } = task;
+  const { run, runner_pid, pendingReport, pendingMessages, prompt, reports, brief, batchReported, ...card } = task;
   card.report_count = reports.length;
   card.followups = pendingMessages.length;
   if (full) Object.assign(card, { brief, reports, pending_messages: pendingMessages });
@@ -87,11 +87,14 @@ export class Ledger {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(file);
     this.db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;');
-    if (this.db.prepare('PRAGMA user_version').get().user_version > 1) {
+    const schema = this.db.prepare('PRAGMA user_version').get().user_version;
+    if (schema === 1) return;
+    if (schema > 1) {
       this.db.close();
       throw new Error('账本由新版本创建，请升级插件');
     }
     this.db.exec(`
+      BEGIN IMMEDIATE;
       CREATE TABLE IF NOT EXISTS tasks (
         id TEXT PRIMARY KEY, owner TEXT NOT NULL, doc TEXT NOT NULL CHECK(json_valid(doc)),
         status TEXT AS (json_extract(doc,'$.status')) STORED,
@@ -108,6 +111,7 @@ export class Ledger {
         id INTEGER PRIMARY KEY, owner TEXT, body TEXT, created INTEGER, claimed INTEGER DEFAULT 0
       );
       PRAGMA user_version=1;
+      COMMIT;
     `);
   }
 
@@ -262,7 +266,10 @@ export class Ledger {
           if (task.depends_on.some(ref => this.get(scope.owner, ref).status !== 'done')) {
             throw new Error('请先完成所有前置任务');
           }
-          if (action === 'retry' && task.status === 'cancelled') task.conversation_id = null;
+          if (action === 'retry' && task.status === 'cancelled') {
+            task.conversation_id = null;
+            task.prompt = task.brief;
+          }
           this.requeue(task);
         }
         this.save(task);
@@ -377,16 +384,21 @@ export class Ledger {
     delete task.runner_pid;
     delete task.activity;
     task.cancelling = false;
-    if (task.pendingMessages.length && task.conversation_id && !['cancelled', 'interrupted'].includes(status)) {
+    if (task.pendingMessages.length && task.conversation_id && ['done', 'ended'].includes(status)) {
       task.prompt = task.pendingMessages.shift();
       this.requeue(task);
     }
     this.save(task);
     if (active(task)) return;
-    const group = task.batch_id
+    const initialBatch = task.batch_id && !task.batchReported;
+    const group = initialBatch
       ? this.db.prepare('SELECT doc FROM tasks WHERE owner=? AND batch=? ORDER BY rowid').all(task.owner, task.batch_id).map(parse)
       : [task];
     if (group.some(active)) return;
+    if (initialBatch) {
+      this.db.prepare("UPDATE tasks SET doc=json_set(doc,'$.batchReported',1) WHERE owner=? AND batch=?")
+        .run(task.owner, task.batch_id);
+    }
     const receipt = group.map(item => ({
       task_id: item.task_id, status: item.status, attempt: item.attempt, summary: item.summary.slice(0, group.length > 1 ? 260 : 1200)
     }));

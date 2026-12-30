@@ -71,6 +71,24 @@ test('前置失败逐级取消，排队中不能用追问跳过依赖', t => {
   assert.equal(db.claim(), null);
 });
 
+test('批内的延后追问在首次批报中结算，批后续派只回报当前任务', t => {
+  const { db, scope } = setup(t);
+  db.launch(scope, [brief, brief], true);
+  const first = db.claim();
+  db.changeRun(first, task => { task.conversation_id = 'worker'; });
+  db.action(scope, first.task_id, 'message', '追加要求');
+  db.complete(db.claim(), done);
+  db.complete(first, done);
+  assert.equal(db.takeReceipt(), null);
+  db.complete(db.claim(), done);
+  const batch = db.takeReceipt();
+  assert.equal(JSON.parse(batch.body).length, 2);
+  db.acknowledge(batch, true);
+  db.action(scope, first.task_id, 'message', '继续');
+  db.complete(db.claim(), done);
+  assert.equal(JSON.parse(db.takeReceipt().body).length, 1);
+});
+
 test('报告只认本轮，追问延后，取消优先于迟到的成功报告', t => {
   const { db, scope } = setup(t);
   db.launch(scope, [brief]);

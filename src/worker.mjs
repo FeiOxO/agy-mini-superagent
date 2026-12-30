@@ -68,7 +68,9 @@ function terminate(child) {
 
 export function parseResult(result) {
   if (result?.status !== 'SUCCESS') {
-    return { status: 'failed', summary: String(result?.error || 'agy 未返回成功结果') };
+    const states = { WAITING: 'blocked', CANCELED: 'cancelled', INTERRUPTED: 'interrupted' };
+    const summary = result?.error?.message || result?.error || result?.response || 'agy 未返回成功结果';
+    return { status: states[result?.status] ?? 'failed', summary: String(summary) };
   }
   let report = result.structured_output;
   if (!report || typeof report === 'string') {
@@ -123,7 +125,7 @@ async function runJob(ledger, job) {
       }
       if (event.event === 'step_update') {
         const step = event.step_update;
-        const activity = step?.tool_name || (step?.step_type === 'agent_response' ? '整理报告' : '');
+        const activity = step?.tool_info?.name || step?.tool_name || (step?.step_type === 'agent_response' ? '整理报告' : '');
         if (activity && activity !== lastActivity) {
           lastActivity = activity;
           ledger.changeRun(job, task => { task.activity = String(activity).slice(0, 100); });
@@ -142,6 +144,7 @@ async function runJob(ledger, job) {
   const code = await closed;
   clearInterval(poll);
   if (error) return { status: 'failed', summary: error };
+  if (result && result.status !== 'SUCCESS') return parseResult(result);
   if (code !== 0 || !initialized || !result) {
     const message = result?.error || stderr.trim().split('\n').at(-1) || `agy 未产生完整结果（退出码 ${code}）`;
     return { status: 'failed', summary: String(message).slice(0, 800) };

@@ -5,21 +5,33 @@ function inject(message) {
   return { injectSteps: [{ systemMessage: { systemMessage: message } }] };
 }
 
+function contextPatch(call) {
+  if (!call) return;
+  if (/^mcp_agy[-_]mini[-_]superagent_ms_dispatch_/.test(call.name)) {
+    return key => ({ dispatch_context: key });
+  }
+  if (call.name !== 'call_mcp_tool') return;
+  const { ServerName, ToolName, Arguments = {} } = call.args ?? {};
+  if (!/^agy[-_]mini[-_]superagent_ms$/.test(ServerName) || !/^dispatch_/.test(ToolName)) return;
+  const serialized = typeof Arguments === 'string';
+  const args = serialized ? JSON.parse(Arguments) : Arguments;
+  return key => {
+    const updated = { ...args, dispatch_context: key };
+    return { Arguments: serialized ? JSON.stringify(updated) : updated };
+  };
+}
+
 function handle(payload) {
-  const kind = payload.event || payload.hook_event_name;
+  const kind = payload.hookEventName;
+  const patch = kind === 'PreToolUse' && contextPatch(payload.toolCall);
+  if (kind === 'PreToolUse' && !patch) return {};
   if (kind === 'PreInvocation' && (!existsSync(dataFile) || process.env.AGY_MINI_RUN)) return {};
-  const roots = payload.workspacePaths || payload.workspace_paths || [];
+  const roots = payload.workspacePaths || payload.workspaceRoots || [];
   const paths = Array.isArray(roots) && roots.length ? roots : [payload.cwd];
-  const scope = scopeFor(payload.conversationId || payload.conversation_id || payload.session_id, paths, process.env.AGY_MINI_RUN);
+  const scope = scopeFor(payload.conversationId, paths, process.env.AGY_MINI_RUN);
   const db = new Ledger();
   try {
-    if (kind === 'PreToolUse') {
-      const name = payload.toolName || payload.tool_name || '';
-      if (!/dispatch_(launch|launch_many|workspaces|candidates|list|inspect|message|cancel|wait|report)$/.test(name)) return {};
-      const raw = payload.toolArgs ?? payload.tool_input ?? {};
-      const args = typeof raw === 'string' ? JSON.parse(raw) : raw;
-      return { modifiedArgs: { ...args, dispatch_context: db.register(scope) } };
-    }
+    if (patch) return { overwrite: patch(db.register(scope)) };
     if (kind === 'SessionStart') {
       const key = db.register(scope);
       return inject(`Mini Superagent 已加载。仅在需要派发时使用 dispatch_*。如果工具缺少上下文，传入本会话的 dispatch_context="${key}"。勿将此值放入任务简报或交给其他会话。`);
