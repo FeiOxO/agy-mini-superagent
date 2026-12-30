@@ -31,9 +31,9 @@ agy plugin list --json
 agy plugin validate "$env:USERPROFILE\.gemini\config\plugins\agy-mini-superagent" --strict
 ```
 
-使用 `.\install.ps1 -NodePath 'D:\node\node.exe'` 指定运行时。仅打包用 `.\install.ps1 -PackOnly`。便携 ZIP 位于 `dist`，解压后可再次运行安装器。已有旧版时等任务结束，运行 `.\install.ps1 -Update`。从 0.1.0 升级时自动迁移 SQLite 账本，保留任务、报告和待投递回执。0.2.0 与 0.2.1 共用账本版本 2。
+使用 `.\install.ps1 -NodePath 'D:\node\node.exe'` 指定运行时。仅打包用 `.\install.ps1 -PackOnly`。便携 ZIP 位于 `dist`，解压后可再次运行安装器。已有旧版时等任务结束，运行 `.\install.ps1 -Update`。从 0.1.0 升级时自动迁移 SQLite 账本，保留任务、报告和待投递回执。0.2.0 至 0.2.2 共用账本版本 2。
 
-桌面端从辅助面板加载 Sidecar。CLI 也能用派发工具。若旧会话尚未加载插件，请新建会话，检查插件列表中的 `agy-mini-superagent` 是否启用。
+桌面端从辅助面板加载 Sidecar。工作台跟随反重力切换深浅主题，未收到宿主主题时使用系统配色。CLI 也能用派发工具。若旧会话尚未加载插件，请新建会话，检查插件列表中的 `agy-mini-superagent` 是否启用。
 
 ## 工具和行为
 
